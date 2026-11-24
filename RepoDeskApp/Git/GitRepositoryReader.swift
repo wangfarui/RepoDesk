@@ -35,6 +35,16 @@ protocol GitRepositoryReading: Sendable {
         revision: String?,
         author: String?
     ) async throws -> [GitCommitSummary]
+    func history(
+        repositoryURL: URL,
+        path: String?,
+        hashPrefix: String?,
+        limit: Int,
+        skip: Int,
+        revision: String?,
+        author: String?,
+        excludingMerges: Bool
+    ) async throws -> [GitCommitSummary]
     func branches(repositoryURL: URL) async throws -> [GitBranch]
     func authors(repositoryURL: URL) async throws -> [String]
     func currentUserName(repositoryURL: URL) async throws -> String?
@@ -66,6 +76,48 @@ protocol GitRepositoryReading: Sendable {
 }
 
 extension GitRepositoryReading {
+    func history(
+        repositoryURL: URL,
+        path: String?,
+        hashPrefix: String?,
+        limit: Int,
+        skip: Int,
+        revision: String?,
+        author: String?,
+        excludingMerges: Bool
+    ) async throws -> [GitCommitSummary] {
+        guard limit > 0, skip >= 0 else { return [] }
+        // Readers without native merge filtering must paginate visible commits, not raw rows.
+        let pageSize = excludingMerges ? 200 : limit
+        var offset = excludingMerges ? 0 : skip
+        var matches: [GitCommitSummary] = []
+        while true {
+            try Task.checkCancellation()
+            let page: [GitCommitSummary]
+            if let hashPrefix, !hashPrefix.isEmpty {
+                page = try await searchHistory(
+                    repositoryURL: repositoryURL, hashPrefix: hashPrefix, path: path,
+                    limit: pageSize, skip: offset, revision: revision, author: author
+                )
+            } else if let path {
+                page = try await fileHistory(
+                    repositoryURL: repositoryURL, path: path, limit: pageSize, skip: offset,
+                    revision: revision, author: author
+                )
+            } else {
+                page = try await history(
+                    repositoryURL: repositoryURL, limit: pageSize, skip: offset,
+                    revision: revision, author: author
+                )
+            }
+            guard excludingMerges else { return page }
+            matches.append(contentsOf: page.filter { !$0.isMerge })
+            if page.count < pageSize || matches.count >= skip + limit { break }
+            offset += page.count
+        }
+        return Array(matches.dropFirst(skip).prefix(limit))
+    }
+
     func selectedHistoryChanges(repositoryURL: URL, hashes: [String]) async throws -> GitHistorySelectedChanges {
         var details: [GitCommitDetail] = []
         for hash in hashes.reversed() {
@@ -551,9 +603,11 @@ struct SystemGitRepositoryReader: GitRepositoryReading {
         limit: Int,
         skip: Int,
         revision: String?,
-        author: String?
+        author: String?,
+        excludingMerges: Bool = false
     ) async throws -> [GitCommitSummary] {
         var arguments = ["log"]
+        if excludingMerges { arguments.append("--no-merges") }
         if path != nil {
             arguments.append("--follow")
         }
@@ -891,6 +945,29 @@ struct SystemGitRepositoryReader: GitRepositoryReading {
 
     func history(
         repositoryURL: URL,
+        path: String?,
+        hashPrefix: String?,
+        limit: Int,
+        skip: Int,
+        revision: String?,
+        author: String?,
+        excludingMerges: Bool
+    ) async throws -> [GitCommitSummary] {
+        if let hashPrefix, !hashPrefix.isEmpty {
+            return try await searchHistory(
+                repositoryURL: repositoryURL, hashPrefix: hashPrefix, path: path,
+                limit: limit, skip: skip, revision: revision, author: author,
+                excludingMerges: excludingMerges
+            )
+        }
+        return try await loadHistory(
+            repositoryURL: repositoryURL, path: path, limit: limit, skip: skip,
+            revision: revision, author: author, excludingMerges: excludingMerges
+        )
+    }
+
+    func history(
+        repositoryURL: URL,
         limit: Int,
         skip: Int,
         revision: String?,
@@ -915,6 +992,23 @@ struct SystemGitRepositoryReader: GitRepositoryReading {
         revision: String?,
         author: String?
     ) async throws -> [GitCommitSummary] {
+        try await searchHistory(
+            repositoryURL: repositoryURL, hashPrefix: hashPrefix, path: path,
+            limit: limit, skip: skip, revision: revision, author: author,
+            excludingMerges: false
+        )
+    }
+
+    func searchHistory(
+        repositoryURL: URL,
+        hashPrefix: String,
+        path: String?,
+        limit: Int,
+        skip: Int,
+        revision: String?,
+        author: String?,
+        excludingMerges: Bool
+    ) async throws -> [GitCommitSummary] {
         let prefix = hashPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !prefix.isEmpty, prefix.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               limit > 0, skip >= 0 else { return [] }
@@ -922,6 +1016,7 @@ struct SystemGitRepositoryReader: GitRepositoryReading {
         // Enumerate hashes in the filtered history before paginating matches. Loading only
         // hashes keeps repository-wide searches small even when the target is very old.
         var arguments = ["log", "--format=%H"]
+        if excludingMerges { arguments.append("--no-merges") }
         if path != nil { arguments.append("--follow") }
         if let author {
             arguments.append(contentsOf: [

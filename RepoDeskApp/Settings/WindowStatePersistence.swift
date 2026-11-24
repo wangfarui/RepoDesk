@@ -49,6 +49,7 @@ struct WorkspaceWindowState: Codable, Equatable {
     var selectedChangeRepositoryID: String?
     var historyBranchFiltersByRepository: [String: GitHistoryBranchFilter]
     var historyAuthorFiltersByRepository: [String: GitHistoryAuthorFilter]
+    var historyHidesMergeCommitsByRepository: [String: Bool]
     var selectedCommitHashesByRepository: [String: String]
     var selectedCommitFilesByRepository: [String: HistoryCommitFileSelection]
     var mavenSelectionsByRepository: [String: MavenWindowSelection]
@@ -88,6 +89,7 @@ struct WorkspaceWindowState: Codable, Equatable {
         case selectedChangeRepositoryID
         case historyBranchFiltersByRepository
         case historyAuthorFiltersByRepository
+        case historyHidesMergeCommitsByRepository
         case selectedCommitHashesByRepository
         case selectedCommitFilesByRepository
         case mavenSelectionsByRepository
@@ -108,6 +110,7 @@ struct WorkspaceWindowState: Codable, Equatable {
         selectedChangeRepositoryID: String? = nil,
         historyBranchFiltersByRepository: [String: GitHistoryBranchFilter] = [:],
         historyAuthorFiltersByRepository: [String: GitHistoryAuthorFilter] = [:],
+        historyHidesMergeCommitsByRepository: [String: Bool] = [:],
         selectedCommitHashesByRepository: [String: String] = [:],
         selectedCommitFilesByRepository: [String: HistoryCommitFileSelection] = [:],
         mavenSelectionsByRepository: [String: MavenWindowSelection] = [:],
@@ -126,6 +129,7 @@ struct WorkspaceWindowState: Codable, Equatable {
         self.selectedChangeRepositoryID = selectedChangeRepositoryID
         self.historyBranchFiltersByRepository = historyBranchFiltersByRepository
         self.historyAuthorFiltersByRepository = historyAuthorFiltersByRepository
+        self.historyHidesMergeCommitsByRepository = historyHidesMergeCommitsByRepository
         self.selectedCommitHashesByRepository = selectedCommitHashesByRepository
         self.selectedCommitFilesByRepository = selectedCommitFilesByRepository
         self.mavenSelectionsByRepository = mavenSelectionsByRepository
@@ -170,6 +174,10 @@ struct WorkspaceWindowState: Codable, Equatable {
         historyAuthorFiltersByRepository = try container.decodeIfPresent(
             [String: GitHistoryAuthorFilter].self,
             forKey: .historyAuthorFiltersByRepository
+        ) ?? [:]
+        historyHidesMergeCommitsByRepository = try container.decodeIfPresent(
+            [String: Bool].self,
+            forKey: .historyHidesMergeCommitsByRepository
         ) ?? [:]
         selectedCommitHashesByRepository = try container.decodeIfPresent(
             [String: String].self,

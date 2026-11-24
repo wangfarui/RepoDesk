@@ -61,6 +61,15 @@ swiftc \
   -Xcc "-fmodules-cache-path=${module_cache}" \
   -strict-concurrency=complete -warnings-as-errors \
   -I "${project_dir}/build" -L "${project_dir}/build" -lRepoDesk \
+  "${project_dir}/scripts/verify-history-merge-filter.swift" \
+  -o "${project_dir}/build/verify-history-merge-filter"
+DYLD_LIBRARY_PATH="${project_dir}/build" "${project_dir}/build/verify-history-merge-filter"
+
+swiftc \
+  -parse-as-library \
+  -Xcc "-fmodules-cache-path=${module_cache}" \
+  -strict-concurrency=complete -warnings-as-errors \
+  -I "${project_dir}/build" -L "${project_dir}/build" -lRepoDesk \
   "${project_dir}/scripts/verify-maven-repository.swift" \
   -o "${project_dir}/build/verify-maven-repository"
 DYLD_LIBRARY_PATH="${project_dir}/build" "${project_dir}/build/verify-maven-repository"

@@ -143,6 +143,16 @@ struct HistoryView: View {
                     .popover(isPresented: $showsUserFilter, arrowEdge: .bottom) {
                         userFilterPopover
                     }
+
+                    Toggle("隐藏合并提交", isOn: Binding(
+                        get: { appState.historyHidesMergeCommits },
+                        set: { appState.setHistoryHidesMergeCommits($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.caption)
+                    .fixedSize()
+                    .help("隐藏有两个或更多父提交的 Merge Commit；按 Repository 记住此选项")
                 }
 
                 HStack(spacing: 6) {
@@ -220,9 +230,11 @@ struct HistoryView: View {
                     ContentUnavailableView(
                         "没有匹配的 Commit",
                         systemImage: "clock.arrow.circlepath",
-                        description: Text(appState.normalizedHistoryHashQuery.isEmpty
-                            ? "没有 Commit 符合当前 Branch 和 User 筛选。"
-                            : "没有 Commit 符合当前 Hash、Branch 和 User 筛选。")
+                        description: Text(appState.historyHidesMergeCommits
+                            ? "没有 Commit 符合当前筛选；已隐藏合并提交，可关闭开关查看。"
+                            : (appState.normalizedHistoryHashQuery.isEmpty
+                                ? "没有 Commit 符合当前 Branch 和 User 筛选。"
+                                : "没有 Commit 符合当前 Hash、Branch 和 User 筛选。"))
                     )
                 }
             }

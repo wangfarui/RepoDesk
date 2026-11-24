@@ -221,6 +221,9 @@ final class AppState {
     var historyFilePath: String?
     var historyBranchFilter: GitHistoryBranchFilter = .current
     var historyAuthorFilter: GitHistoryAuthorFilter = .all
+    var historyHidesMergeCommits: Bool {
+        selectedRepositoryID.flatMap { rememberedHistoryHidesMergeCommits[$0] } ?? false
+    }
     private(set) var historyHashQuery = ""
     var normalizedHistoryHashQuery: String {
         historyHashQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -263,6 +266,7 @@ final class AppState {
     var rememberedChangeSelections: [RegisteredRepository.ID: GitChangeSelection] = [:]
     var rememberedHistoryBranchFilters: [RegisteredRepository.ID: GitHistoryBranchFilter] = [:]
     var rememberedHistoryAuthorFilters: [RegisteredRepository.ID: GitHistoryAuthorFilter] = [:]
+    var rememberedHistoryHidesMergeCommits: [RegisteredRepository.ID: Bool] = [:]
     var rememberedCommitHashes: [RegisteredRepository.ID: String] = [:]
     var rememberedCommitFileSelections: [RegisteredRepository.ID: HistoryCommitFileSelection] = [:]
     var rememberedMavenSelections: [RegisteredRepository.ID: MavenWindowSelection] = [:]
@@ -775,6 +779,7 @@ final class AppState {
         rememberedChangeSelections = [:]
         rememberedHistoryBranchFilters = [:]
         rememberedHistoryAuthorFilters = [:]
+        rememberedHistoryHidesMergeCommits = [:]
         rememberedCommitHashes = [:]
         rememberedCommitFileSelections = [:]
         rememberedMavenSelections = [:]
@@ -4603,36 +4608,16 @@ final class AppState {
         }
 
         do {
-            let history: [GitCommitSummary]
-            if !hashPrefix.isEmpty {
-                history = try await gitRepositoryReader.searchHistory(
-                    repositoryURL: repositoryURL,
-                    hashPrefix: hashPrefix,
-                    path: historyFileRepositoryID == repositoryID ? historyFilePath : nil,
-                    limit: 50,
-                    skip: skip,
-                    revision: historyRevision,
-                    author: author
-                )
-            } else if let historyFilePath,
-               historyFileRepositoryID == repositoryID {
-                history = try await gitRepositoryReader.fileHistory(
-                    repositoryURL: repositoryURL,
-                    path: historyFilePath,
-                    limit: 50,
-                    skip: skip,
-                    revision: historyRevision,
-                    author: author
-                )
-            } else {
-                history = try await gitRepositoryReader.history(
-                    repositoryURL: repositoryURL,
-                    limit: 50,
-                    skip: skip,
-                    revision: historyRevision,
-                    author: author
-                )
-            }
+            let history = try await gitRepositoryReader.history(
+                repositoryURL: repositoryURL,
+                path: historyFileRepositoryID == repositoryID ? historyFilePath : nil,
+                hashPrefix: hashPrefix,
+                limit: 50,
+                skip: skip,
+                revision: historyRevision,
+                author: author,
+                excludingMerges: historyHidesMergeCommits
+            )
             guard historyRequestID == requestID else { return }
             if reset {
                 commitHistory = history
@@ -5033,6 +5018,14 @@ final class AppState {
         resetHistorySelectionAndReload()
     }
 
+    func setHistoryHidesMergeCommits(_ hidesMerges: Bool) {
+        guard selectedRepositoryID != nil, historyHidesMergeCommits != hidesMerges else { return }
+        if let repositoryID = selectedRepositoryID {
+            rememberedHistoryHidesMergeCommits[repositoryID] = hidesMerges ? true : nil
+        }
+        resetHistorySelectionAndReload()
+    }
+
     func setHistoryHashQuery(_ query: String) {
         let previousQuery = normalizedHistoryHashQuery
         historyHashQuery = query
@@ -5385,6 +5378,7 @@ final class AppState {
         rememberedChangeSelections[id] = nil
         rememberedHistoryBranchFilters[id] = nil
         rememberedHistoryAuthorFilters[id] = nil
+        rememberedHistoryHidesMergeCommits[id] = nil
         rememberedCommitHashes[id] = nil
         commitMessageDrafts[id] = nil
         if let removedRepositoryURL {
@@ -5860,6 +5854,9 @@ final class AppState {
         if let author = rememberedHistoryAuthorFilters.removeValue(forKey: oldID) {
             rememberedHistoryAuthorFilters[newID] = author
         }
+        if let hidesMerges = rememberedHistoryHidesMergeCommits.removeValue(forKey: oldID) {
+            rememberedHistoryHidesMergeCommits[newID] = hidesMerges
+        }
         if let hash = rememberedCommitHashes.removeValue(forKey: oldID) {
             rememberedCommitHashes[newID] = hash
         }
@@ -6073,6 +6070,7 @@ final class AppState {
         rememberedChangeSelections = state.selectedChangesByRepository
         rememberedHistoryBranchFilters = state.historyBranchFiltersByRepository
         rememberedHistoryAuthorFilters = state.historyAuthorFiltersByRepository
+        rememberedHistoryHidesMergeCommits = state.historyHidesMergeCommitsByRepository
         rememberedCommitHashes = state.selectedCommitHashesByRepository
         rememberedCommitFileSelections = state.selectedCommitFilesByRepository
         rememberedMavenSelections = state.mavenSelectionsByRepository
@@ -6145,6 +6143,7 @@ final class AppState {
             selectedChangeRepositoryID: selectedChangeRepositoryID,
             historyBranchFiltersByRepository: rememberedHistoryBranchFilters,
             historyAuthorFiltersByRepository: rememberedHistoryAuthorFilters,
+            historyHidesMergeCommitsByRepository: rememberedHistoryHidesMergeCommits,
             selectedCommitHashesByRepository: rememberedCommitHashes,
             selectedCommitFilesByRepository: rememberedCommitFileSelections,
             mavenSelectionsByRepository: rememberedMavenSelections,
