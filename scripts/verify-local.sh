@@ -954,6 +954,7 @@ swiftc \
   "${project_dir}/RepoDeskApp/Git/GitDiffParser.swift" \
   "${project_dir}/RepoDeskApp/Git/GitHistoryParser.swift" \
   "${project_dir}/RepoDeskApp/Git/GitStatusParser.swift" \
+  "${project_dir}/RepoDeskApp/Git/GitHistorySelection.swift" \
   "${project_dir}/RepoDeskApp/Git/GitRepositoryReader.swift" \
   "${project_dir}/RepoDeskApp/Git/GitBranchChangesCollector.swift" \
   "${project_dir}/RepoDeskApp/Git/GitLineChanges.swift" \
@@ -1084,6 +1085,15 @@ swiftc \
 
 DYLD_LIBRARY_PATH="${project_dir}/build" \
   "${project_dir}/build/verify-editor-input"
+
+swiftc \
+  -parse-as-library \
+  -Xcc "-fmodules-cache-path=${module_cache}" \
+  -strict-concurrency=complete -warnings-as-errors \
+  -I "${project_dir}/build" -L "${project_dir}/build" -lRepoDesk \
+  "${project_dir}/scripts/verify-history-multi-selection.swift" \
+  -o "${project_dir}/build/verify-history-multi-selection"
+DYLD_LIBRARY_PATH="${project_dir}/build" "${project_dir}/build/verify-history-multi-selection"
 
 "${script_dir}/build-local.sh"
 

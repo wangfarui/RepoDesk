@@ -338,7 +338,8 @@ struct HistoryView: View {
 
     private func commitRow(_ commit: GitCommitSummary) -> some View {
         Button {
-            appState.selectCommit(commit.hash)
+            let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+            appState.selectHistoryCommit(commit.hash, command: modifiers.contains(.command), shift: modifiers.contains(.shift))
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(commit.subject)
@@ -370,7 +371,7 @@ struct HistoryView: View {
         }
         .buttonStyle(.plain)
         .background(
-            appState.selectedCommitHash == commit.hash ? Color.accentColor.opacity(0.14) : .clear,
+            appState.selectedCommitHashes.contains(commit.hash) ? Color.accentColor.opacity(0.14) : .clear,
             in: .rect(cornerRadius: 6)
         )
         .contextMenu {
@@ -384,7 +385,15 @@ struct HistoryView: View {
             Group {
                 if let detail = appState.selectedCommitDetail {
                     VStack(alignment: .leading, spacing: 0) {
-                        commitHeader(detail)
+                        if appState.hasMultipleHistoryCommits {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("已选择 \(appState.selectedCommitHashes.count) 个提交").fontWeight(.semibold)
+                                Text("仅汇总所选提交的改动 · Merge 按第一父提交计算")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.padding(10)
+                        } else {
+                            commitHeader(detail)
+                        }
                         Divider()
                         commitFiles(detail)
                     }
@@ -407,8 +416,8 @@ struct HistoryView: View {
                 } description: {
                     Text(error)
                 } actions: {
-                    if let hash = appState.selectedCommitHash {
-                        Button("重试", systemImage: "arrow.clockwise") { appState.selectCommit(hash) }
+                    if appState.selectedCommitHash != nil {
+                        Button("重试", systemImage: "arrow.clockwise") { appState.retryHistoryCommitSelection() }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -660,7 +669,8 @@ struct HistoryView: View {
     }
 
     private func historyBlameMenuAction(for file: GitCommitFile) -> (() -> Void)? {
-        guard (file.path as NSString).pathExtension.lowercased() != "jar",
+        guard !appState.hasMultipleHistoryCommits,
+              (file.path as NSString).pathExtension.lowercased() != "jar",
               !appState.isLoadingCommit, !appState.isLoadingCommitDiff,
               appState.selectedCommitDetail?.summary.hash == appState.selectedCommitHash else { return nil }
         if appState.selectedCommitFile == file, appState.isHistoryBlameCurrent,
@@ -695,7 +705,9 @@ struct HistoryView: View {
     private var commitFileDiff: some View {
         ZStack {
             Group {
-                if let repository = appState.selectedRepository,
+                if appState.hasMultipleHistoryCommits {
+                    HistorySelectionDiffView(appState: appState)
+                } else if let repository = appState.selectedRepository,
                    let repositoryURL = appState.repositoryURL(for: repository),
                    let hash = appState.selectedCommitHash,
                    let detail = appState.selectedCommitDetail,

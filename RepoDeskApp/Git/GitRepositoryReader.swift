@@ -40,6 +40,7 @@ protocol GitRepositoryReading: Sendable {
     func currentUserName(repositoryURL: URL) async throws -> String?
     func commit(repositoryURL: URL, hash: String) async throws -> GitCommitDetail
     func containingBranches(repositoryURL: URL, hash: String) async throws -> [String]
+    func selectedHistoryChanges(repositoryURL: URL, hashes: [String]) async throws -> GitHistorySelectedChanges
     func pushPreparation(
         repositoryURL: URL,
         targetRemoteBranch: String?
@@ -65,6 +66,15 @@ protocol GitRepositoryReading: Sendable {
 }
 
 extension GitRepositoryReading {
+    func selectedHistoryChanges(repositoryURL: URL, hashes: [String]) async throws -> GitHistorySelectedChanges {
+        var details: [GitCommitDetail] = []
+        for hash in hashes.reversed() {
+            try Task.checkCancellation()
+            details.append(try await commit(repositoryURL: repositoryURL, hash: hash))
+        }
+        return GitHistorySelectedChanges(details: details)
+    }
+
     func lineChangeBaseline(repositoryURL: URL, path: String, originalPath: String?) async throws -> String? { nil }
     func lineChanges(
         repositoryURL: URL, path: String, originalPath: String?, text: String
@@ -1155,6 +1165,27 @@ struct SystemGitRepositoryReader: GitRepositoryReading {
         let name = String(decoding: result.standardOutput, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty ? nil : name
+    }
+
+    func selectedHistoryChanges(repositoryURL: URL, hashes: [String]) async throws -> GitHistorySelectedChanges {
+        guard !hashes.isEmpty else { return GitHistorySelectedChanges(details: []) }
+        let selected = Set(hashes)
+        // Walk ancestry rather than trusting author dates or filtered list positions.
+        let ordered = String(decoding: try await runGit(["rev-list", "--topo-order"] + hashes + ["--"],
+            in: repositoryURL), as: UTF8.self).split(separator: "\n").map(String.init).filter { selected.contains($0) }
+        var details: [GitCommitDetail] = []
+        for hash in ordered.reversed() {
+            try Task.checkCancellation()
+            let data = try await runGit(["show", "-s", "--format=%H%x00%s%x00%an%x00%aI%x00%D%x00%P%x00%ae", hash], in: repositoryURL)
+            guard let summary = parseCommit(data) else {
+                throw GitRepositoryError.commandFailed(arguments: ["show"], message: "Commit metadata was empty")
+            }
+            // In a multi-selection, a merge contributes its first-parent delta once.
+            let files = try await runGit(["diff", "--name-status", "-z", "-M", "-C", "--find-copies-harder",
+                summary.parentHashes.first ?? Self.emptyTreeHash, hash, "--"], in: repositoryURL, allowsEmptyOutput: true)
+            details.append(GitCommitDetail(summary: summary, files: parseCommitFiles(files), parentHashes: summary.parentHashes))
+        }
+        return GitHistorySelectedChanges(details: details)
     }
 
     func commit(repositoryURL: URL, hash: String) async throws -> GitCommitDetail {

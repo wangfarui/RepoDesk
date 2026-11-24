@@ -189,7 +189,16 @@ final class AppState {
     var commitHistory: [GitCommitSummary] = []
     var branches: [GitBranch] = []
     var historyAuthors: [String] = []
-    var selectedCommitHash: String?
+    var selectedCommitHash: String? {
+        didSet { if selectedCommitHash == nil { clearHistoryMultiSelection() } }
+    }
+    var historyCommitSelection = HistoryCommitSelection()
+    var selectedHistoryChanges: GitHistorySelectedChanges?
+    var selectedHistoryFileDiff: GitHistorySelectedFileDiff?
+    var selectedCommitHashes: Set<String> {
+        historyCommitSelection.hashes.isEmpty ? Set(selectedCommitHash.map { [$0] } ?? []) : historyCommitSelection.hashes
+    }
+    var hasMultipleHistoryCommits: Bool { selectedCommitHashes.count > 1 }
     var selectedCommitDetail: GitCommitDetail?
     var selectedCommitFile: GitCommitFile?
     var commitFileDiff: GitFileDiff?
@@ -294,6 +303,7 @@ final class AppState {
     @ObservationIgnored private var historyReloadTask: Task<Void, Never>?
     private var branchesRequestID: UUID?
     private var historyAuthorsRequestID: UUID?
+    @ObservationIgnored private var historySelectionTask: Task<Void, Never>?
     private var commitRequestID: UUID?
     private var commitDiffRequestID: UUID?
     private var fileSearchRequestID: UUID?
@@ -4631,7 +4641,13 @@ final class AppState {
                 commitHistory.append(contentsOf: history.filter { !existingHashes.contains($0.hash) })
             }
             hasMoreHistory = history.count == 50
-            if reset {
+            if reset, hasMultipleHistoryCommits {
+                let visible = Set(history.map(\.hash))
+                var selection = historyCommitSelection
+                selection.hashes.formIntersection(visible)
+                if selection.anchor.map({ !visible.contains($0) }) == true { selection.anchor = history.first?.hash }
+                applyHistoryCommitSelection(selection)
+            } else if reset {
                 let rememberedHash = selectedRepositoryID.flatMap { rememberedCommitHashes[$0] }
                 let preferredHash = rememberedHash ?? selectedCommitHash
                 let targetHash = preferredHash.flatMap { preferredHash in
@@ -4679,7 +4695,97 @@ final class AppState {
         isLoadingHistory = false
     }
 
+    private func clearHistoryMultiSelection() {
+        historySelectionTask?.cancel()
+        historySelectionTask = nil
+        historyCommitSelection = HistoryCommitSelection()
+        selectedHistoryChanges = nil
+        selectedHistoryFileDiff = nil
+    }
+
+    func selectHistoryCommit(_ hash: String, command: Bool = false, shift: Bool = false) {
+        var selection = historyCommitSelection
+        if selection.hashes.isEmpty, let selectedCommitHash {
+            selection = HistoryCommitSelection(hashes: [selectedCommitHash], anchor: selectedCommitHash)
+        }
+        selection.select(hash, visibleHashes: commitHistory.map(\.hash), command: command, shift: shift)
+        applyHistoryCommitSelection(selection)
+    }
+
+    private func applyHistoryCommitSelection(_ selection: HistoryCommitSelection) {
+        let hashes = commitHistory.map(\.hash).filter { selection.hashes.contains($0) }
+        guard let representative = hashes.first else {
+            selectedCommitHash = nil
+            commitRequestID = nil
+            commitDiffRequestID = nil
+            selectedCommitDetail = nil
+            selectedCommitFile = nil
+            commitFileDiff = nil
+            mergeCommitFileDiff = nil
+            historyBlame.reset()
+            isLoadingCommit = false
+            isLoadingCommitDiff = false
+            commitErrorMessage = nil
+            commitDiffErrorMessage = nil
+            if let id = selectedRepositoryID {
+                rememberedCommitHashes[id] = nil
+                rememberedCommitFileSelections[id] = nil
+            }
+            persistWindowState()
+            return
+        }
+        if hashes.count == 1 {
+            selectCommit(representative)
+            historyCommitSelection = selection
+            return
+        }
+        guard let repository = selectedRepository, let url = repositoryURL(for: repository) else { return }
+        clearHistoryMultiSelection()
+        historyCommitSelection = selection
+        selectedCommitHash = representative
+        historyBlame.reset()
+        selectedHistoryFileDiff = nil
+        commitDiffRequestID = nil
+        commitDiffErrorMessage = nil
+        commitErrorMessage = nil
+        isLoadingCommitDiff = false
+        let requestID = UUID()
+        commitRequestID = requestID
+        isLoadingCommit = true
+        let preferredPath = selectedCommitFile?.path
+        historySelectionTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let changes = try await gitRepositoryReader.selectedHistoryChanges(repositoryURL: url, hashes: hashes)
+                guard !Task.isCancelled, commitRequestID == requestID, selectedRepositoryID == repository.id else { return }
+                selectedHistoryChanges = changes
+                // Reuse the file outline without presenting one commit's metadata as the group header.
+                selectedCommitDetail = GitCommitDetail(summary: GitCommitSummary(hash: representative,
+                    subject: "所选提交", author: "", authoredAt: nil), files: changes.files)
+                selectedCommitFile = changes.files.first { $0.path == preferredPath }
+                    ?? preferredHistoryFile(in: selectedCommitDetail!) ?? changes.files.first
+                commitFileDiff = nil
+                mergeCommitFileDiff = nil
+                commitRequestID = nil
+                isLoadingCommit = false
+                await loadSelectedCommitDiff()
+            } catch {
+                guard !Task.isCancelled, commitRequestID == requestID else { return }
+                commitErrorMessage = error.localizedDescription
+                commitRequestID = nil
+                isLoadingCommit = false
+            }
+        }
+    }
+
+    func retryHistoryCommitSelection() {
+        if hasMultipleHistoryCommits { applyHistoryCommitSelection(historyCommitSelection) }
+        else if let hash = selectedCommitHash { selectCommit(hash) }
+    }
+
     func selectCommit(_ hash: String) {
+        clearHistoryMultiSelection()
+        historyCommitSelection = HistoryCommitSelection(hashes: [hash], anchor: hash)
         guard let repository = selectedRepository,
               let repositoryURL = repositoryURL(for: repository) else { return }
         selectedCommitHash = hash
@@ -4745,9 +4851,10 @@ final class AppState {
     func selectCommitFile(_ file: GitCommitFile, annotate: Bool = false) {
         guard selectedCommitDetail?.files.contains(file) == true else { return }
         selectedCommitFile = file
+        selectedHistoryFileDiff = nil
         commitDiffRequestID = nil
         historyBlame.reset()
-        if let repositoryID = selectedRepositoryID,
+        if !hasMultipleHistoryCommits, let repositoryID = selectedRepositoryID,
            let commitHash = selectedCommitHash {
             rememberedCommitFileSelections[repositoryID] = HistoryCommitFileSelection(
                 commitHash: commitHash,
@@ -4768,7 +4875,7 @@ final class AppState {
     }
 
     func annotateHistoryCommitFile(_ file: GitCommitFile) {
-        guard !isLoadingCommit, !isLoadingCommitDiff else { return }
+        guard !hasMultipleHistoryCommits, !isLoadingCommit, !isLoadingCommitDiff else { return }
         if selectedCommitFile == file, isHistoryBlameCurrent {
             historyBlame.toggleAll(using: gitRepositoryReader)
         } else {
@@ -4800,6 +4907,10 @@ final class AppState {
     }
 
     func loadSelectedCommitDiff(annotate: Bool = false) async {
+        if hasMultipleHistoryCommits {
+            await loadSelectedHistoryFileDiff()
+            return
+        }
         guard let repository = selectedRepository,
               let repositoryURL = repositoryURL(for: repository),
               let hash = selectedCommitHash,
@@ -4869,6 +4980,31 @@ final class AppState {
         }
     }
 
+    private func loadSelectedHistoryFileDiff() async {
+        guard let repository = selectedRepository, let url = repositoryURL(for: repository),
+              let changes = selectedHistoryChanges, let file = selectedCommitFile else { return }
+        let requestID = UUID()
+        commitDiffRequestID = requestID
+        isLoadingCommitDiff = true
+        commitDiffErrorMessage = nil
+        selectedHistoryFileDiff = nil
+        historyBlame.reset()
+        do {
+            if (file.path as NSString).pathExtension.lowercased() != "jar" {
+                let diff = try await GitHistorySelectionComparer(reader: gitRepositoryReader).compare(
+                    repositoryURL: url, changes: changes, file: file, ignoringWhitespace: ignoresWhitespaceInDiff)
+                guard !Task.isCancelled, commitDiffRequestID == requestID else { return }
+                selectedHistoryFileDiff = diff
+            }
+        } catch {
+            guard !Task.isCancelled, commitDiffRequestID == requestID else { return }
+            commitDiffErrorMessage = error.localizedDescription
+        }
+        guard commitDiffRequestID == requestID else { return }
+        commitDiffRequestID = nil
+        isLoadingCommitDiff = false
+    }
+
     func jumpToSource(
         repositoryID: RegisteredRepository.ID,
         path: String,
@@ -4933,6 +5069,7 @@ final class AppState {
     }
 
     private func resetHistoryHashSearch() {
+        clearHistoryMultiSelection()
         historyReloadTask?.cancel()
         historyReloadTask = nil
         historyRequestID = nil
