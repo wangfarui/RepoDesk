@@ -2287,45 +2287,45 @@ final class AppState {
 
     func blameForMergeConflict(
         file: GitConflictFile,
-        resultContent: String
+        resultContent: String,
+        includeSources: Bool = true
     ) async throws -> GitMergeConflictBlame {
         guard let repositoryURL = activeRepositoryURL else {
             return GitMergeConflictBlame()
         }
 
-        async let yoursRequest = try? gitRepositoryReader.blame(
-            repositoryURL: repositoryURL,
-            path: file.path,
-            revision: "HEAD",
-            contentsPath: nil
-        )
-        async let theirsRequest = try? gitRepositoryReader.blame(
-            repositoryURL: repositoryURL,
-            path: file.path,
-            revision: "MERGE_HEAD",
-            contentsPath: nil
-        )
+        async let yours: [GitBlameLine] = includeSources && file.hasOurs
+            ? gitRepositoryReader.blame(repositoryURL: repositoryURL, path: file.path, revision: "HEAD", contentsPath: nil)
+            : []
+        async let theirs: [GitBlameLine] = includeSources && file.hasTheirs
+            ? gitRepositoryReader.blame(repositoryURL: repositoryURL, path: file.path, revision: "MERGE_HEAD", contentsPath: nil)
+            : []
 
-        let temporaryDirectoryURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RepoDesk-MergeConflict-Blame-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: temporaryDirectoryURL,
-            withIntermediateDirectories: true
-        )
-        defer { try? FileManager.default.removeItem(at: temporaryDirectoryURL) }
-        let contentsURL = temporaryDirectoryURL.appendingPathComponent("result")
-        try Data(resultContent.utf8).write(to: contentsURL, options: .atomic)
-        let resultLines = (try? await gitRepositoryReader.blame(
-            repositoryURL: repositoryURL,
-            path: file.path,
-            revision: "HEAD",
-            contentsPath: contentsURL.path
-        )) ?? uncommittedBlameLines(for: resultContent)
+        var result: [GitBlameLine] = []
+        if !resultContent.isEmpty {
+            let temporaryDirectoryURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("RepoDesk-MergeConflict-Blame-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: temporaryDirectoryURL, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: temporaryDirectoryURL) }
+            let contentsURL = temporaryDirectoryURL.appendingPathComponent("result")
+            try Data(resultContent.utf8).write(to: contentsURL, options: .atomic)
+            result = try await gitRepositoryReader.blame(
+                repositoryURL: repositoryURL,
+                path: file.path,
+                revision: "HEAD",
+                contentsPath: contentsURL.path
+            ).map { line in
+                // Git emits a synthetic author and time for lines from --contents.
+                line.isUncommitted ? GitBlameLine(
+                    lineNumber: line.lineNumber, commitHash: line.commitHash, author: "未提交", authoredAt: nil
+                ) : line
+            }
+        }
 
-        return GitMergeConflictBlame(
-            yours: (await yoursRequest ?? []).indexedByLineNumber,
-            result: resultLines.indexedByLineNumber,
-            theirs: (await theirsRequest ?? []).indexedByLineNumber
+        return try await GitMergeConflictBlame(
+            yours: yours.indexedByLineNumber,
+            result: result.indexedByLineNumber,
+            theirs: theirs.indexedByLineNumber
         )
     }
 

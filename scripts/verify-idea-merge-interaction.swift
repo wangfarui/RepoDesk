@@ -13,7 +13,21 @@ enum VerifyIdeaMergeInteraction {
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.06))
         view.layoutSubtreeIfNeeded()
     }
-    static func main() throws {
+    static func waitUntil(_ view: NSView, _ message: String, _ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !predicate(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            settle(view)
+        }
+        try require(predicate(), message)
+    }
+
+    static func runPreview() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.run()
+    }
+
+    static func main() async throws {
         _ = NSApplication.shared
         let preview = !CommandLine.arguments.contains("--verify")
         NSApp.setActivationPolicy(preview ? .regular : .accessory)
@@ -28,13 +42,27 @@ enum VerifyIdeaMergeInteraction {
         let initial = GitThreeWayMergeDocument(base: base, ours: ours, theirs: theirs, automaticallyApply: false)
         var file = GitConflictFile(path: "Orders.java", ours: ours, theirs: theirs, result: base, isResolved: false, base: base)
         file.mergeDocument = initial
-        let controller = NSHostingController(rootView: MergeConflictEditorSheet(file: file, yoursBranch: "test", theirsBranch: "incoming", fontSize: 13, apply: { _ in true }))
+        var requests: [Bool] = []
+        let controller = NSHostingController(rootView: MergeConflictEditorSheet(
+            file: file, yoursBranch: "test", theirsBranch: "incoming", fontSize: 13, apply: { _ in true },
+            loadBlame: { result, includeSources in
+                requests.append(includeSources)
+                let author = result.contains("right-one") ? "Incoming Author" : "Base Author"
+                func line(_ author: String) -> GitBlameLine {
+                    GitBlameLine(lineNumber: 9, commitHash: String(repeating: "a", count: 40),
+                                 author: author, authoredAt: Date(timeIntervalSince1970: 1_700_000_000))
+                }
+                return GitMergeConflictBlame(yours: includeSources ? [9: line("Local Author")] : [:],
+                                             result: [9: line(author)],
+                                             theirs: includeSources ? [9: line("Incoming Author")] : [:])
+            }
+        ))
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1440, height: 820), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = "Merge Orders.java — IDEA interaction verification"
         window.isReleasedWhenClosed = false
         window.alphaValue = preview ? 1 : 0.01
         window.contentViewController = controller
-        if preview { window.makeKeyAndOrderFront(nil) }
+        if preview { window.makeKeyAndOrderFront(nil) } else { window.orderBack(nil) }
         let host = controller.view
         settle(host)
         guard let canvas = descendants(host).compactMap({ $0 as? MergeCanvasView }).first,
@@ -98,13 +126,42 @@ enum VerifyIdeaMergeInteraction {
         settings.showLineNumbers = true; settings.softWrap = true; settings.showWhitespaces = true; settle(host)
         try require(coordinator.texts[1].layoutManager?.showsInvisibleCharacters == true, "Whitespace setting did not reach the native document")
         settings.softWrap = false; settings.showWhitespaces = false; settle(host)
+        func toggleBlame(_ pane: Int, expected: NSControl.StateValue) throws {
+            guard let item = coordinator.gutters[pane].menu(for: event)?.items.first,
+                  let action = item.action else { throw MergeInteractionFailure(message: "Line gutter has no Blame menu") }
+            try require(item.title == "Annotate with Git Blame" && item.state == expected, "Blame menu has the wrong checked state")
+            try require(NSApp.sendAction(action, to: item.target, from: item), "Blame toggle did not dispatch")
+        }
+        try toggleBlame(2, expected: .off)
+        try await waitUntil(host, "Three inline annotations did not load") {
+            coordinator.gutters.map { $0.blameLines[9]?.author } == ["Local Author", "Base Author", "Incoming Author"]
+        }
+        try require(requests == [true] && coordinator.gutters.allSatisfy { $0.blameWidth > 0 },
+                    "Opening Blame did not load the three panes together")
+        try require(coordinator.texts[1].isEditable, "Blame disabled editing the Result")
+        button(first, 2, "Accept")!.performClick(nil)
+        try require(coordinator.gutters[1].blameLines.isEmpty && !coordinator.gutters[0].blameLines.isEmpty,
+                    "Result displayed stale annotations or discarded source annotations")
+        try await waitUntil(host, "Blame did not refresh after accepting the incoming line") {
+            coordinator.gutters[1].blameLines[9]?.author == "Incoming Author"
+        }
+        state.undoManager.undo()
+        try await waitUntil(host, "Blame did not refresh after undo") {
+            coordinator.gutters[1].blameLines[9]?.author == "Base Author"
+        }
+        try require(requests == [true, false, false], "Result refresh queried source histories again")
         if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
             host.cacheDisplay(in: host.bounds, to: bitmap)
             let output = root.appendingPathComponent("build/idea-merge-parity.png")
             try bitmap.representation(using: .png, properties: [:])!.write(to: output, options: .atomic)
         }
+        try toggleBlame(0, expected: .on)
+        try await waitUntil(host, "Closing Blame did not hide all three annotations") {
+            coordinator.gutters.allSatisfy { $0.blameWidth == 0 && $0.blameLines.isEmpty }
+        }
+        print("Inline merge Blame passed (three-pane toggle, incoming attribution, stale result protection and undo refresh)")
         print("IDEA merge interaction passed (block-local actions, independent selection, Ctrl+Click, undo/redo, source immutability, context menu, scroll and viewport clipping)")
-        if preview { NSApp.activate(ignoringOtherApps: true); NSApp.run() }
+        if preview { runPreview() }
         else { window.contentViewController = nil; window.close() }
     }
 }

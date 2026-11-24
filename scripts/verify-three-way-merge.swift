@@ -134,6 +134,20 @@ enum VerifyThreeWayMerge {
         do { try await op.continueMerge(repositoryURL: url); throw VerificationFailure(message: "Continue accepted unresolved index") }
         catch is GitRepositoryOperationError { }
         var file = files.first { $0.path == "text.txt" }!
+        let repository = RegisteredRepository(displayName: "merge", relativePath: ".", isPinned: false)
+        let app = AppState(workspace: WorkspaceSummary(name: "merge", path: url.path), repositories: [repository],
+                           selectedRepositoryID: repository.id, gitRepositoryOperator: op, restoresWorkspaceOnLaunch: false)
+        app.navigationContext = .repository(repository.id)
+        let blame = try await app.blameForMergeConflict(file: file, resultContent: "top\ntheirs\nmanual\nbottom\n")
+        try require(blame.yours[2]?.message == "ours" && blame.theirs[2]?.message == "theirs",
+                    "Source annotations did not use their respective revisions")
+        try require(blame.result[2]?.commitHash == blame.theirs[2]?.commitHash,
+                    "Accepted incoming line lost its commit attribution")
+        try require(blame.result[3]?.author == "未提交" && blame.result[3]?.authoredAt == nil && blame.result[3]?.isUncommitted == true,
+                    "Manual line displayed a synthetic author or date")
+        let resultOnly = try await app.blameForMergeConflict(file: file, resultContent: file.ours, includeSources: false)
+        try require(resultOnly.yours.isEmpty && resultOnly.theirs.isEmpty && resultOnly.result[2]?.commitHash == blame.yours[2]?.commitHash,
+                    "Result-only refresh did not preserve the existing attribution rules")
         var doc = GitThreeWayMergeDocument(base: file.base!, ours: file.ours, theirs: file.theirs)
         doc.accept(0, side: .ours)
         file.result = doc.result; file.mergeDocument = doc
@@ -178,10 +192,6 @@ enum VerifyThreeWayMerge {
         try require(!FileManager.default.fileExists(atPath: url.appendingPathComponent("deleted.txt").path), "Delete side created an empty file")
         let binaryBytes = try Data(contentsOf: url.appendingPathComponent("binary.dat"))
         try require(binaryBytes == theirsBinary, "Binary bytes changed")
-        let repository = RegisteredRepository(displayName: "merge", relativePath: ".", isPinned: false)
-        let app = AppState(workspace: WorkspaceSummary(name: "merge", path: url.path), repositories: [repository],
-                           selectedRepositoryID: repository.id, gitRepositoryOperator: op, restoresWorkspaceOnLaunch: false)
-        app.navigationContext = .repository(repository.id)
         await app.reloadMergeSession()
         try require(app.conflictFiles.isEmpty && app.resolvedConflictFiles.count == 3 && app.mergeSourceBranch == nil,
                     "App state did not recover the resolved merge session")

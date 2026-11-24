@@ -154,10 +154,11 @@ struct MergeConflictResolverSheet: View {
                 saveProgress: { document in
                     await appState.saveConflictProgress(path: selection.file.path, result: document.result, document: document)
                 },
-                loadBlame: { result in
+                loadBlame: { result, includeSources in
                     try await appState.blameForMergeConflict(
                         file: selection.file,
-                        resultContent: result
+                        resultContent: result,
+                        includeSources: includeSources
                     )
                 },
                 operationError: { appState.branchOperationErrorMessage },
@@ -332,7 +333,7 @@ struct MergeConflictEditorSheet: View {
     let fontSize: CGFloat
     let apply: (GitThreeWayMergeDocument) async -> Bool
     let saveProgress: (GitThreeWayMergeDocument) async -> Bool
-    let loadBlame: (String) async throws -> GitMergeConflictBlame
+    let loadBlame: @MainActor (String, Bool) async throws -> GitMergeConflictBlame
     let operationError: () -> String?
     let acceptFile: ((GitConflictSide) async -> Bool)?
     @Environment(\.dismiss) private var dismiss
@@ -353,13 +354,14 @@ struct MergeConflictEditorSheet: View {
     @State private var errorMessage: String?
     @State private var comparison: MergeContentsComparison?
     @State private var showsBlame = false
-    @State private var isLoadingBlame = false
-    @State private var blame = GitMergeConflictBlame()
+    @State private var blame: GitMergeConflictBlame?
+    @State private var annotatedResult: String?
+    @State private var blameError: String?
 
     init(file: GitConflictFile, yoursBranch: String, theirsBranch: String, fontSize: CGFloat,
          apply: @escaping (GitThreeWayMergeDocument) async -> Bool,
          saveProgress: @escaping (GitThreeWayMergeDocument) async -> Bool = { _ in false },
-         loadBlame: @escaping (String) async throws -> GitMergeConflictBlame = { _ in GitMergeConflictBlame() },
+         loadBlame: @escaping @MainActor (String, Bool) async throws -> GitMergeConflictBlame = { _, _ in GitMergeConflictBlame() },
          operationError: @escaping () -> String? = { nil },
          acceptFile: ((GitConflictSide) async -> Bool)? = nil) {
         self.file = file; self.yoursBranch = yoursBranch; self.theirsBranch = theirsBranch
@@ -377,10 +379,11 @@ struct MergeConflictEditorSheet: View {
         _selectedID = State(initialValue: document.unresolvedIDs.first ?? document.changes.first?.id)
     }
     var body: some View {
+        let blameRequest = showsBlame ? editor.document.result : nil
         VStack(spacing: 0) {
             toolbar
             Divider()
-            if let errorMessage {
+            if let errorMessage = errorMessage ?? blameError {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 12)).padding(8).frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.yellow.opacity(0.10))
@@ -391,7 +394,9 @@ struct MergeConflictEditorSheet: View {
                               collapsed: collapsed, syncScroll: syncScroll, onSelect: { selectedID = $0 },
                               onExpand: { collapsed = false }, settings: viewSettings,
                               fileExtension: (file.path as NSString).pathExtension,
-                              onNavigate: navigate, onCompareClipboard: compareClipboard, onAnnotate: annotate)
+                              onNavigate: navigate, onCompareClipboard: compareClipboard,
+                              showsBlame: showsBlame, blame: blame, annotatedResult: annotatedResult,
+                              onAnnotate: toggleBlame)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
                 .accessibilityIdentifier("RepoDesk.MergeConflictEditor.SynchronizedScroll")
@@ -437,7 +442,9 @@ struct MergeConflictEditorSheet: View {
                 }
             }.frame(minWidth: 900, minHeight: 550)
         }
-        .sheet(isPresented: $showsBlame) { blameView }
+        .task(id: blameRequest) {
+            if let blameRequest { await refreshBlame(for: blameRequest) }
+        }
     }
     private var toolbar: some View {
         HStack(spacing: 4) {
@@ -590,23 +597,39 @@ struct MergeConflictEditorSheet: View {
         comparison = MergeContentsComparison(title: "\(leftTitle) / \(rightTitle) — \(file.path)", leftTitle: leftTitle, rightTitle: rightTitle, left: left, right: right)
     }
     private func compareClipboard(_ text: String) { compare("Selected Version", text, "Clipboard", NSPasteboard.general.string(forType: .string) ?? "") }
-    private func annotate() {
-        guard !isLoadingBlame else { return }; isLoadingBlame = true
-        Task { do { blame = try await loadBlame(editor.document.result); showsBlame = true } catch { errorMessage = error.localizedDescription }; isLoadingBlame = false }
+    private func toggleBlame() {
+        showsBlame.toggle()
+        if showsBlame {
+            editor.commitPendingText?()
+        } else {
+            blame = nil
+            annotatedResult = nil
+            blameError = nil
+        }
     }
-    private func annotations(_ lines: [Int: GitBlameLine]) -> [Int: NativeGitBlameAnnotation] {
-        lines.mapValues { NativeGitBlameAnnotation(commitHash: $0.commitHash, author: $0.author, authoredAt: $0.authoredAt, isUncommitted: $0.isUncommitted, authorEmail: $0.authorEmail, message: $0.message) }
-    }
-    private var blameView: some View {
-        VStack(spacing: 0) {
-            HStack { Text("Annotate — \(file.path)").font(.headline); Spacer(); Button("Close") { showsBlame = false } }.padding()
-            HStack(spacing: 1) {
-                NativeCodeEditor(text: .constant(file.ours), isEditable: false, showsLineNumbers: true, gitBlame: annotations(blame.yours), fontSize: fontSize)
-                NativeCodeEditor(text: .constant(editor.document.result), isEditable: false, showsLineNumbers: true, gitBlame: annotations(blame.result), fontSize: fontSize)
-                NativeCodeEditor(text: .constant(file.theirs), isEditable: false, showsLineNumbers: true, gitBlame: annotations(blame.theirs), fontSize: fontSize)
+
+    private func refreshBlame(for result: String) async {
+        let previous = blame
+        blameError = nil
+        do {
+            if previous != nil {
+                try await Task.sleep(for: .milliseconds(250))
             }
-        }.frame(minWidth: 1100, minHeight: 600)
+            let loaded = try await loadBlame(result, previous == nil)
+            try Task.checkCancellation()
+            guard showsBlame, editor.document.result == result else { return }
+            blame = GitMergeConflictBlame(
+                yours: previous?.yours ?? loaded.yours,
+                result: loaded.result,
+                theirs: previous?.theirs ?? loaded.theirs
+            )
+            annotatedResult = result
+        } catch {
+            guard !Task.isCancelled, showsBlame, editor.document.result == result else { return }
+            blameError = "Git Blame：\(error.localizedDescription)"
+        }
     }
+
 }
 
 private struct MergeContentsComparison: Identifiable {

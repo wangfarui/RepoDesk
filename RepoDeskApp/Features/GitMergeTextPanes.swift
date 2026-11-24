@@ -48,6 +48,9 @@ struct GitMergeTextPanes: NSViewRepresentable {
     var fileExtension = "txt"
     var onNavigate: (Int) -> Void = { _ in }
     var onCompareClipboard: (String) -> Void = { _ in }
+    var showsBlame = false
+    var blame: GitMergeConflictBlame?
+    var annotatedResult: String?
     var onAnnotate: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -159,6 +162,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
                 }
                 lastDocument = document; lastStyleKey = key
             }
+            updateBlame()
             layout()
             if parent.selectedID != lastSelectedID {
                 lastSelectedID = parent.selectedID
@@ -181,7 +185,10 @@ struct GitMergeTextPanes: NSViewRepresentable {
             let width = max(0, (canvas.bounds.width - 64) / 3), height = canvas.bounds.height
             for pane in 0..<3 {
                 let origin = CGFloat(pane) * (width + 32)
-                let gutterWidth: CGFloat = pane == 1 ? (settings.showLineNumbers ? 42 : 16) : (settings.showLineNumbers ? 72 : 44)
+                let blameWidth = parent.showsBlame ? min(GitBlamePalette.annotationWidth, floor(width * 0.40)) : 0
+                gutters[pane].blameWidth = blameWidth
+                let lineWidth: CGFloat = pane == 1 ? (settings.showLineNumbers ? 42 : 16) : (settings.showLineNumbers ? 72 : 44)
+                let gutterWidth = lineWidth + blameWidth
                 let gutterX = pane == 0 ? origin + width - gutterWidth : origin
                 let codeX = pane == 0 ? origin : origin + gutterWidth
                 gutters[pane].frame = NSRect(x: gutterX, y: 0, width: gutterWidth, height: height)
@@ -276,6 +283,22 @@ struct GitMergeTextPanes: NSViewRepresentable {
             let bottom = documentY(r.end, pane) - scroll.contentView.bounds.minY
             return NSRect(x: 0, y: top, width: gutters[pane].bounds.width, height: max(1, bottom - top))
         }
+        private func updateBlame() {
+            let blame = parent.showsBlame ? parent.blame : nil
+            gutters[0].configureBlame(blame?.yours ?? [:])
+            let resultMatches = parent.annotatedResult == parent.state.document.result && !texts[1].hasMarkedText()
+            gutters[1].configureBlame(resultMatches ? blame?.result ?? [:] : [:])
+            gutters[2].configureBlame(blame?.theirs ?? [:])
+        }
+
+        func blameMenuItem() -> NSMenuItem {
+            let item = MergeMenuItem(title: "Annotate with Git Blame", enabled: enabled) { [weak self] in
+                self?.parent.onAnnotate()
+            }
+            item.state = parent.showsBlame ? .on : .off
+            return item
+        }
+
         func redrawDecorations() {
             for gutter in gutters { gutter.updateActions(); gutter.needsDisplay = true }
             for divider in dividers { divider.needsDisplay = true }
@@ -303,7 +326,11 @@ struct GitMergeTextPanes: NSViewRepresentable {
             return enabled && textView === texts[1]
         }
         func textDidChange(_ notification: Notification) {
-            guard !updating, notification.object as? NSTextView === texts[1], !texts[1].hasMarkedText() else { return }
+            guard !updating, notification.object as? NSTextView === texts[1] else { return }
+            if texts[1].hasMarkedText() {
+                gutters[1].configureBlame([:])
+                return
+            }
             parent.state.change { $0.editResult(texts[1].string) }
             update()
         }
@@ -391,7 +418,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
             add("Select All") { text.selectAll(nil) }
             menu.addItem(.separator())
             add("Compare with Clipboard") { self.parent.onCompareClipboard(text.string) }
-            add("Annotate with Git Blame") { self.parent.onAnnotate() }
+            menu.addItem(blameMenuItem())
             return menu
         }
     }
@@ -411,6 +438,29 @@ struct GitMergeTextPanes: NSViewRepresentable {
     let pane: Int
     weak var coordinator: GitMergeTextPanes.Coordinator?
     private var buttons: [String: MergeGutterButton] = [:]
+    var blameWidth: CGFloat = 0
+    private(set) var blameLines: [Int: GitBlameLine] = [:]
+    private var blameColorScale = GitBlameColorScale(dates: [Date]())
+    private var blameRects: [Int: NSRect] = [:]
+
+    private var lineGutterOrigin: CGFloat { pane == 0 ? 0 : blameWidth }
+    private var blameOrigin: CGFloat { pane == 0 ? bounds.width - blameWidth : 0 }
+
+    func configureBlame(_ lines: [Int: GitBlameLine]) {
+        guard blameLines != lines else { return }
+        blameLines = lines
+        blameColorScale = GitBlameColorScale(dates: lines.values.compactMap { $0.isUncommitted ? nil : $0.authoredAt })
+        needsDisplay = true
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let coordinator else { return nil }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(coordinator.blameMenuItem())
+        return menu
+    }
+
     override var isFlipped: Bool { true }
     init(pane: Int) { self.pane = pane; super.init(frame: .zero); wantsLayer = true; layer?.masksToBounds = true }
     required init?(coder: NSCoder) { nil }
@@ -434,7 +484,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
                 let button = buttons[key] ?? MergeGutterButton()
                 if buttons[key] == nil { buttons[key] = button; addSubview(button) }
                 let x: CGFloat = pane == 0 ? (operation == "Ignore" ? 8 : 27) : (pane == 1 ? 3 : (operation == "Accept" ? 23 : 43))
-                button.frame = NSRect(x: x, y: max(-16, r.minY - 1), width: 18, height: 18)
+                button.frame = NSRect(x: lineGutterOrigin + x, y: max(-16, r.minY - 1), width: 18, height: 18)
                 button.image = GitMergeAppearance.actionIcon(operation, pane: pane, append: change.hasAppliedSide)
                 button.isEnabled = c.enabled
                 button.toolTip = operation + (change.isConflict && operation != "Resolve" ? " (Ctrl+Click to resolve conflict)" : "")
@@ -454,7 +504,13 @@ struct GitMergeTextPanes: NSViewRepresentable {
             let resolved = pane == 1 ? change.isResolved : (pane == 0 ? change.oursState : change.theirsState) != .pending
             if !resolved { c.color(change).withAlphaComponent(0.58).setFill(); r.intersection(bounds).fill() }
         }
-        guard c.settings.showLineNumbers else { return }
+        removeAllToolTips()
+        blameRects.removeAll(keepingCapacity: true)
+        if blameWidth > 0 {
+            GitBlamePalette.background(for: nil).setFill()
+            NSRect(x: blameOrigin, y: 0, width: blameWidth, height: bounds.height).fill()
+        }
+        guard c.settings.showLineNumbers || blameWidth > 0 else { return }
         let text = c.texts[pane], scroll = c.scrolls[pane]
         guard let layout = text.layoutManager, let container = text.textContainer else { return }
         let glyphs = layout.glyphRange(forBoundingRect: NSRect(x: 0, y: max(0, scroll.contentView.bounds.minY - text.textContainerInset.height), width: text.bounds.width, height: bounds.height + 20), in: container)
@@ -469,13 +525,52 @@ struct GitMergeTextPanes: NSViewRepresentable {
             let y = c.documentY(c.offsets[pane][line], pane) - scroll.contentView.bounds.minY
             let glyph = layout.glyphRange(forCharacterRange: NSRange(location: c.offsets[pane][line], length: 0), actualCharacterRange: nil).location
             if glyph < layout.numberOfGlyphs, layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).height < 2 { continue }
+            if blameWidth > 0, let annotation = blameLines[line + 1] {
+                drawBlame(annotation, at: y, rowHeight: ceil(c.parent.fontSize * 1.5))
+            }
+            guard c.settings.showLineNumbers else { continue }
             let label = "\(line + 1)" as NSString
             let attributes: [NSAttributedString.Key: Any] = [.font: GitMergeAppearance.codeFont(max(10, c.parent.fontSize - 1)), .foregroundColor: NSColor.secondaryLabelColor]
             let width = label.size(withAttributes: attributes).width
-            let x = pane == 0 ? bounds.width - width - 5 : (pane == 1 ? bounds.width - width - 8 : 18 - width)
+            let lineWidth = bounds.width - blameWidth
+            let x = lineGutterOrigin + (pane == 0 ? lineWidth - width - 5 : (pane == 1 ? lineWidth - width - 8 : 18 - width))
             label.draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
         }
     }
+
+    private func drawBlame(_ annotation: GitBlameLine, at y: CGFloat, rowHeight: CGFloat) {
+        let row = NSRect(x: blameOrigin, y: y, width: blameWidth, height: rowHeight)
+        let visible = row.intersection(bounds)
+        guard !visible.isEmpty else { return }
+        let level = annotation.isUncommitted ? nil : blameColorScale.level(for: annotation.authoredAt)
+        GitBlamePalette.background(for: level).setFill()
+        visible.fill()
+
+        let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: annotation.isUncommitted ? NSColor.secondaryLabelColor : GitBlamePalette.foreground(for: level),
+            .paragraphStyle: paragraph
+        ]
+        let date = annotation.isUncommitted ? "" : annotation.authoredAt.map(GitBlamePalette.dateFormatter.string(from:)) ?? ""
+        let textY = y + max(0, (rowHeight - 14) / 2)
+        (date as NSString).draw(in: NSRect(x: blameOrigin + 6, y: textY, width: 66, height: 14), withAttributes: attributes)
+        let author = annotation.isUncommitted ? "未提交" : annotation.author
+        (author as NSString).draw(in: NSRect(x: blameOrigin + 76, y: textY, width: max(0, blameWidth - 82), height: 14), withAttributes: attributes)
+        blameRects[annotation.lineNumber] = visible
+        addToolTip(visible, owner: self, userData: nil)
+    }
+
+    @objc func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag,
+                    point: NSPoint, userData: UnsafeMutableRawPointer?) -> String {
+        guard let line = blameRects.first(where: { $0.value.contains(point) })?.key,
+              let blame = blameLines[line] else { return "" }
+        return GitBlamePalette.detailText(hash: blame.commitHash, author: blame.author, email: blame.authorEmail,
+                                          date: blame.authoredAt, message: blame.message, isUncommitted: blame.isUncommitted)
+    }
+
 }
 
 @MainActor final class MergeChangeDivider: NSView {
