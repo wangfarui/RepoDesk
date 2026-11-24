@@ -46,8 +46,14 @@ private final class NativeCodeTextView: NSTextView {
     private var isCompositionCompletionPending = false
     var isComposingText: Bool { isSettingMarkedText || hasMarkedText() }
     var compositionEndedHandler: (() -> Void)?
+    var windowAttachmentHandler: (() -> Void)?
 
     override var undoManager: UndoManager? { documentUndoManager }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { windowAttachmentHandler?() }
+    }
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         isSettingMarkedText = true
@@ -648,6 +654,9 @@ struct NativeCodeEditor: NSViewRepresentable {
             guard let textView else { return }
             coordinator?.textDidChange(Notification(name: NSText.didChangeNotification, object: textView))
         }
+        textView.windowAttachmentHandler = { [weak coordinator = context.coordinator] in
+            coordinator?.applyPendingNavigation()
+        }
         textView.goToLineHandler = { [weak coordinator = context.coordinator] in
             coordinator?.requestGoToLine()
         }
@@ -717,6 +726,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         guard let textView = scrollView.documentView as? NativeCodeTextView else { return }
         guard isSectionActive else {
             context.coordinator.cancelVisibleLineReport()
+            context.coordinator.cancelPendingNavigation()
             textView.isJavaNavigationEnabled = false
             if scrollView.window?.firstResponder === textView {
                 scrollView.window?.makeFirstResponder(nil)
@@ -790,7 +800,7 @@ struct NativeCodeEditor: NSViewRepresentable {
             }
             context.coordinator.lastAppliedSemanticTokens = semanticTokens
             context.coordinator.invalidateContentSearch()
-            context.coordinator.resetExternalNavigation()
+            context.coordinator.resetExternalNavigation(sourceChanged: sourceChanged)
             if sourceChanged {
                 context.coordinator.configureImportFolding(enabled: foldsJavaImports, expanded: importsExpanded, sourceChanged: true)
                 context.coordinator.refreshLineNumbers()
@@ -850,6 +860,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         private var isAdjustingScroll = false
         private var lastScrolledLine: Int?
         private var lastNavigationRequestID: UUID?
+        private var pendingNavigationRequest: NativeTextNavigationRequest?
         private var lastContentSearchNavigationRequestID: UUID?
         private var lastFocusRequestID: UUID?
         private var pendingCenterRequestID: UUID?
@@ -1043,6 +1054,7 @@ struct NativeCodeEditor: NSViewRepresentable {
             guard !isApplyingStyle,
                   let textView = notification.object as? NSTextView else { return }
             let source = textView.string
+            if synchronizedText != source { pendingCenterRequestID = nil }
             synchronizedText = source
             if text.wrappedValue != source { text.wrappedValue = source }
             // Do not replace attributes, restore selections, or fold source while
@@ -1127,8 +1139,14 @@ struct NativeCodeEditor: NSViewRepresentable {
                 && range.length <= length - range.location
         }
 
-        func resetExternalNavigation() {
+        func resetExternalNavigation(sourceChanged: Bool) {
             lastScrolledLine = nil
+            if sourceChanged { pendingCenterRequestID = nil }
+        }
+
+        func cancelPendingNavigation() {
+            pendingNavigationRequest = nil
+            pendingCenterRequestID = nil
         }
 
         func scrollIfNeeded(to line: Int?) {
@@ -1138,7 +1156,15 @@ struct NativeCodeEditor: NSViewRepresentable {
         }
 
         func navigateIfNeeded(to request: NativeTextNavigationRequest?) {
-            guard let request, request.id != lastNavigationRequestID else { return }
+            pendingNavigationRequest = request
+            applyPendingNavigation()
+        }
+
+        func applyPendingNavigation() {
+            // SwiftUI can create the editor before AppKit can display an indicator.
+            guard let request = pendingNavigationRequest, textView?.window != nil else { return }
+            pendingNavigationRequest = nil
+            guard request.id != lastNavigationRequestID else { return }
             cancelVisibleLineReport()
             if let range = request.range {
                 navigate(to: range)
@@ -1161,11 +1187,8 @@ struct NativeCodeEditor: NSViewRepresentable {
             guard let range = index.contentRange(forLine: line, in: textView.string) else { return }
             importFolding?.reveal(range)
             textView.setSelectedRange(NSRange(location: range.location, length: 0))
-            if range.length > 0 {
-                textView.showFindIndicator(for: range)
-            }
-            center(range, in: textView)
             textView.window?.makeFirstResponder(textView)
+            center(range, in: textView, showsIndicator: true)
         }
 
         private func navigate(to sourceRange: JavaSourceRange) {
@@ -1177,14 +1200,11 @@ struct NativeCodeEditor: NSViewRepresentable {
             }
             importFolding?.reveal(range)
             textView.setSelectedRange(range)
-            if range.length > 0 {
-                textView.showFindIndicator(for: range)
-            }
-            center(range, in: textView)
             textView.window?.makeFirstResponder(textView)
+            center(range, in: textView, showsIndicator: true)
         }
 
-        private func center(_ range: NSRange, in textView: NSTextView) {
+        private func center(_ range: NSRange, in textView: NSTextView, showsIndicator: Bool = false) {
             let requestID = UUID()
             pendingCenterRequestID = requestID
             centerImmediately(range, in: textView)
@@ -1194,6 +1214,9 @@ struct NativeCodeEditor: NSViewRepresentable {
                       let textView else { return }
                 textView.layoutSubtreeIfNeeded()
                 self.centerImmediately(range, in: textView)
+                if showsIndicator, range.length > 0, textView.window != nil {
+                    textView.showFindIndicator(for: range)
+                }
             }
         }
 

@@ -99,7 +99,9 @@ enum VerifyJavaLanguage {
         try verifyClickRequestsContextualNavigation()
         try verifyMethodDeclarationSelectionRanges()
         try verifyEditorNavigationShortcuts()
-        try await verifyNavigationRestoresFocusAfterMounting()
+        for usesAsyncSourceStyling in [true, false] {
+            try await verifyMethodNavigationAfterMounting(usesAsyncSourceStyling: usesAsyncSourceStyling)
+        }
         try await verifyNavigationCentersTargetAfterMounting()
         try verifySettingsAndWireFormats()
         try verifyUTF16Navigation()
@@ -468,27 +470,70 @@ enum VerifyJavaLanguage {
     }
 
     @MainActor
-    private static func verifyNavigationRestoresFocusAfterMounting() async throws {
-        let text = "class Caller {}"
-        let coordinator = NativeCodeEditor(text: .constant(text), isEditable: true).makeCoordinator()
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
-        textView.string = text
-        coordinator.textView = textView
-        coordinator.navigateIfNeeded(to: NativeTextNavigationRequest(line: 1))
+    private static func verifyMethodNavigationAfterMounting(usesAsyncSourceStyling: Bool) async throws {
+        let text = "class Target {\n    void targetMethod() {}\n}"
+        let method = JavaSourceRange(
+            start: JavaSourcePosition(line: 1, character: 9),
+            end: JavaSourcePosition(line: 1, character: 21)
+        )
+        let selection = (text as NSString).range(of: "targetMethod")
+        let newTabRequest = NativeTextNavigationRequest(range: method)
+        var handledID: UUID?
+        var editor = NativeCodeEditor(
+            text: .constant(text),
+            isEditable: true,
+            style: .source(fileExtension: "java"),
+            navigationRequest: newTabRequest,
+            onNavigationHandled: { handledID = $0 },
+            contentIdentity: "Target.java",
+            usesAsyncSourceStyling: usesAsyncSourceStyling
+        )
+        let hostingView = NSHostingView(rootView: editor)
+        hostingView.frame = NSRect(x: 0, y: 0, width: 400, height: 200)
+        hostingView.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        try require(handledID == nil, "New tab consumed method navigation before its editor had a window")
 
         let window = NSWindow(
-            contentRect: textView.frame,
+            contentRect: hostingView.frame,
             styleMask: [.titled],
             backing: .buffered,
             defer: false
         )
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.contentView?.addSubview(textView)
-        try await Task.sleep(for: .milliseconds(20))
+        window.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        guard let textView = findTextView(in: hostingView) else {
+            throw JavaVerificationError(description: "New tab did not mount a source editor")
+        }
         try require(
             window.firstResponder === textView,
             "Java navigation did not restore focus when the target editor mounted"
+        )
+        try require(
+            handledID == newTabRequest.id && textView.selectedRange() == selection,
+            "New tab did not select the Java method after mounting"
+        )
+
+        editor.navigationRequest = nil
+        editor.semanticTokens = [JavaSemanticToken(range: method, style: .method)]
+        hostingView.rootView = editor
+        try await Task.sleep(for: .milliseconds(80))
+        try require(
+            findTextView(in: hostingView) === textView && textView.selectedRange() == selection,
+            "Semantic highlighting cleared the new tab's selection (async styling: \(usesAsyncSourceStyling))"
+        )
+
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        let existingTabRequest = NativeTextNavigationRequest(range: method)
+        editor.navigationRequest = existingTabRequest
+        hostingView.rootView = editor
+        try await Task.sleep(for: .milliseconds(80))
+        try require(
+            handledID == existingTabRequest.id && textView.selectedRange() == selection,
+            "An already mounted editor did not select the Java method"
         )
     }
 
