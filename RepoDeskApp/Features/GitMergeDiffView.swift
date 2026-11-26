@@ -1,6 +1,55 @@
 import AppKit
 import SwiftUI
 
+/// Merge subjects retain historical branch names even after refs move or are deleted.
+/// Current refs and branch containment cannot establish the original merge direction.
+struct HistoryMergeBranchNames: Equatable, Sendable {
+    let target: String?
+    let source: String?
+
+    var targetTitle: String { target.map { "目标分支：\($0)" } ?? "目标父提交" }
+    var sourceTitle: String { source.map { "来源分支：\($0)" } ?? "来源父提交" }
+
+    init(detail: GitCommitDetail? = nil) {
+        guard let detail, detail.isTwoParentMerge else {
+            target = nil
+            source = nil
+            return
+        }
+        let subject = detail.summary.subject
+        let patterns = [
+            #"^Merge (?:branch |remote-tracking branch )'([^']+)'(?: of \S+)?(?: into (\S+))?$"#,
+            #"^Merge (\S+) into (\S+)$"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: subject, range: NSRange(subject.startIndex..., in: subject)),
+                  let sourceRange = Range(match.range(at: 1), in: subject),
+                  Self.isBranchName(String(subject[sourceRange])) else { continue }
+            let targetName = Range(match.range(at: 2), in: subject).map { String(subject[$0]) }
+            guard targetName.map(Self.isBranchName) ?? true else { continue }
+            source = String(subject[sourceRange])
+            target = targetName
+            return
+        }
+        target = nil
+        source = nil
+    }
+
+    private static func isBranchName(_ name: String) -> Bool {
+        guard !name.isEmpty, name != "HEAD", !name.hasPrefix("-"),
+              !name.hasSuffix("."), !name.contains(".."), !name.contains("@{"),
+              !name.unicodeScalars.contains(where: {
+                  CharacterSet.whitespacesAndNewlines.contains($0)
+                      || CharacterSet.controlCharacters.contains($0)
+                      || "~^:?*[\\'\"".unicodeScalars.contains($0)
+              }) else { return false }
+        return name.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+            !$0.isEmpty && !$0.hasPrefix(".") && !$0.hasSuffix(".lock")
+        }
+    }
+}
+
 enum GitMergeDiffLineKind: Equatable, Sendable {
     case unchanged
     case changed
@@ -148,6 +197,7 @@ private struct GitMergeContentSearchMatch {
 @MainActor
 struct GitMergeDiffView: View {
     let diff: GitMergeFileDiff
+    let branchNames: HistoryMergeBranchNames
     let ignoresWhitespace: Bool
     let toggleIgnoreWhitespace: () -> Void
     let jumpToSource: (Int?) -> Void
@@ -183,9 +233,11 @@ struct GitMergeDiffView: View {
         blame: [GitHistoryBlameSide: [Int: GitBlameLine]] = [:],
         toggleBlame: @escaping (GitHistoryBlameSide) -> (() -> Void)? = { _ in nil },
         fontSize: CGFloat = NSFont.systemFontSize,
-        expandedGapIDs: Binding<Set<String>>? = nil
+        expandedGapIDs: Binding<Set<String>>? = nil,
+        branchNames: HistoryMergeBranchNames = HistoryMergeBranchNames()
     ) {
         self.diff = diff
+        self.branchNames = branchNames
         self.ignoresWhitespace = ignoresWhitespace
         self.toggleIgnoreWhitespace = toggleIgnoreWhitespace
         self.jumpToSource = jumpToSource
@@ -465,10 +517,14 @@ struct GitMergeDiffView: View {
                 .foregroundStyle(paneColor(pane))
             Text(paneTitle(pane))
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(paneTitle(pane))
             Spacer(minLength: 4)
             Text(paneHash(pane))
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
+                .fixedSize()
         }
         .padding(.horizontal, 8)
         .frame(height: headerHeight)
@@ -793,9 +849,9 @@ struct GitMergeDiffView: View {
 
     private func paneTitle(_ pane: GitHistoryBlameSide) -> String {
         switch pane {
-        case .target: "目标父提交"
+        case .target: branchNames.targetTitle
         case .result: "合并结果"
-        case .source: "来源父提交"
+        case .source: branchNames.sourceTitle
         }
     }
 

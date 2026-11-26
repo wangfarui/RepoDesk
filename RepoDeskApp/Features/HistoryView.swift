@@ -747,7 +747,8 @@ struct HistoryView: View {
                         },
                         blame: historyBlameAnnotations,
                         toggleBlame: historyBlameToggle,
-                        fontSize: CGFloat(appState.fileContentFontSize)
+                        fontSize: CGFloat(appState.fileContentFontSize),
+                        branchNames: HistoryMergeBranchNames(detail: appState.selectedCommitDetail)
                     )
                 } else if let repository = appState.selectedRepository,
                           let file = appState.selectedCommitFile,
