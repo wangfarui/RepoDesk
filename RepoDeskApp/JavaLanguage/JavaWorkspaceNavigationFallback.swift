@@ -69,11 +69,19 @@ enum JavaWorkspaceNavigationFallback {
         for request: JavaNavigationRequest,
         sourceFilesByType: [String: [URL]]
     ) -> [JavaNavigationTarget] {
-        guard let symbol = identifier(at: request.position, in: request.documentText) else {
+        let document = request.documentText as NSString
+        guard let symbolRange = identifierRange(at: request.position, in: request.documentText) else {
             return []
         }
+        let symbol = document.substring(with: symbolRange)
 
         guard !isMethodDeclaration(request) else { return [] }
+
+        if let typeFiles = sourceFilesByType[symbol],
+           let target = typeDefinition(named: symbol, files: typeFiles,
+                                       documentText: request.documentText, symbolRange: symbolRange) {
+            return [target]
+        }
 
         let offset = utf16Offset(for: request.position, in: request.documentText)
         let prefix = (request.documentText as NSString).substring(
@@ -116,6 +124,66 @@ enum JavaWorkspaceNavigationFallback {
             }
         }
         return []
+    }
+
+    private static func typeDefinition(
+        named symbol: String,
+        files: [URL],
+        documentText: String,
+        symbolRange: NSRange
+    ) -> JavaNavigationTarget? {
+        let document = codeMaskingLiterals(in: documentText)
+        let source = document as NSString
+        let beforeSymbol = source.substring(to: symbolRange.location).trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterSymbol = source.substring(from: NSMaxRange(symbolRange)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard source.substring(with: symbolRange) == symbol,
+              !beforeSymbol.hasSuffix("."), !afterSymbol.hasPrefix("(") else { return nil }
+
+        let importPattern = #"\bimport\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.(\*|[A-Za-z_$][\w$]*)\s*;"#
+        guard let imports = try? NSRegularExpression(pattern: importPattern) else { return nil }
+        let matches = imports.matches(in: document, range: NSRange(location: 0, length: source.length))
+        let explicitPackages = Set(matches.filter { source.substring(with: $0.range(at: 2)) == symbol }
+            .map { source.substring(with: $0.range(at: 1)) })
+        let wildcardPackages = Set(matches.filter { source.substring(with: $0.range(at: 2)) == "*" }
+            .map { source.substring(with: $0.range(at: 1)) })
+        let localPackage = packageName(in: document)
+        let visiblePackages = explicitPackages.isEmpty ? wildcardPackages.union([localPackage]) : explicitPackages
+        let candidates = files.compactMap { file -> JavaNavigationTarget? in
+            guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+            let code = codeMaskingLiterals(in: text)
+            let targetPackage = packageName(in: code)
+            guard visiblePackages.contains(targetPackage) else { return nil }
+            return sourceTypeTarget(named: symbol, fileURL: file, text: text, code: code, packageName: targetPackage)
+        }
+        if explicitPackages.isEmpty {
+            let localTargets = candidates.filter { $0.containerName == localPackage }
+            if !localTargets.isEmpty { return localTargets.count == 1 ? localTargets.first : nil }
+        }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    private static func sourceTypeTarget(
+        named name: String,
+        fileURL: URL,
+        text: String,
+        code: String,
+        packageName: String
+    ) -> JavaNavigationTarget? {
+        let pattern = #"\b(class|interface|enum|record)\s+("#
+            + NSRegularExpression.escapedPattern(for: name) + #")(?![\w$])"#
+        let source = code as NSString
+        guard let match = try? NSRegularExpression(pattern: pattern).firstMatch(
+            in: code, range: NSRange(location: 0, length: source.length)
+        ) else { return nil }
+        let kind: JavaSymbolKind = switch source.substring(with: match.range(at: 1)) {
+        case "interface": .interface
+        case "enum": .enum
+        case "record": .struct
+        default: .class
+        }
+        let range = sourceRange(in: text, utf16Range: match.range(at: 2))
+        return JavaNavigationTarget(fileURL: fileURL, range: range, selectionRange: range,
+                                    name: name, detail: nil, containerName: packageName, kind: kind)
     }
 
     private static func findIncomingCallTargets(
@@ -368,6 +436,10 @@ enum JavaWorkspaceNavigationFallback {
     }
 
     private static func identifier(at position: JavaSourcePosition, in text: String) -> String? {
+        identifierRange(at: position, in: text).map { (text as NSString).substring(with: $0) }
+    }
+
+    private static func identifierRange(at position: JavaSourcePosition, in text: String) -> NSRange? {
         let offset = utf16Offset(for: position, in: text)
         let source = text as NSString
         guard source.length > 0 else { return nil }
@@ -378,7 +450,7 @@ enum JavaWorkspaceNavigationFallback {
         var end = index + 1
         while start > 0, isIdentifierCharacter(source.character(at: start - 1)) { start -= 1 }
         while end < source.length, isIdentifierCharacter(source.character(at: end)) { end += 1 }
-        return source.substring(with: NSRange(location: start, length: end - start))
+        return NSRange(location: start, length: end - start)
     }
 
     private static func isIdentifierCharacter(_ character: unichar) -> Bool {

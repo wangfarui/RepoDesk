@@ -110,7 +110,56 @@ enum VerifyJavaLanguage {
         try await verifySchedulerAndForegroundPreemption()
         try await verifyNavigationWaitsForReadyCachedRepository()
         try verifyNavigationTargetSources()
+        try await verifySourceTypeNavigation()
         print("Java language verification passed")
+    }
+
+    private static func verifySourceTypeNavigation() async throws {
+        let workspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RepoDesk-SourceTypeNavigation-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let consumer = workspace.appendingPathComponent("src/main/java/orders/OrderChain.java")
+        let validator = workspace.appendingPathComponent("src/main/java/orders/validation/OrderValidator.java")
+        let otherValidator = workspace.appendingPathComponent("src/main/java/other/OrderValidator.java")
+        let text = """
+        package orders;
+        import orders.empty.*;
+        import orders.validation.*;
+        class OrderChain {
+            protected OrderValidator validator;
+        }
+        """
+        for (file, contents) in [
+            (consumer, text),
+            (validator, "package orders.validation;\npublic class OrderValidator {}"),
+            (otherValidator, "package other;\npublic class OrderValidator {}")
+        ] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: file)
+        }
+        let repositories = [RegisteredRepository(displayName: "orders", relativePath: ".", isPinned: false)]
+        for (importLine, expected) in [
+            ("import orders.empty.*;", validator),
+            ("import other.OrderValidator;", otherValidator),
+            ("import other.*;", nil)
+        ] {
+            let document = text.replacingOccurrences(of: "import orders.empty.*;", with: importLine)
+            for action in [JavaNavigationAction.contextual, .declaration] {
+                let targets = await JavaWorkspaceNavigationFallback.targets(
+                    for: JavaNavigationRequest(action: action, fileURL: consumer,
+                                               position: JavaSourcePosition(line: 4, character: 17),
+                                               documentText: document),
+                    workspaceURL: workspace,
+                    repositories: repositories
+                )
+                try require(targets.map(\.fileURL) == expected.map { [$0.standardizedFileURL] } ?? [],
+                            "Source type resolution failed for \(importLine): \(targets)")
+                if expected != nil {
+                    try require(targets.first?.kind == .class && targets.first?.range.start.line == 1,
+                                "Source navigation did not select the class declaration: \(targets)")
+                }
+            }
+        }
     }
 
     private static func verifyNavigationTargetSources() throws {
