@@ -33,6 +33,17 @@ enum VerifyGitPushPreparation {
         try git(["commit", "--message", "Base"], in: repositoryURL)
         try git(["remote", "add", "origin", remoteURL.path], in: repositoryURL)
         try git(["push", "--set-upstream", "origin", "main"], in: repositoryURL)
+        try await verifyAppPush(
+            repositoryURL: repositoryURL,
+            target: "release_20261124",
+            expectedUpstream: "origin/main",
+            retryAfterFailure: true
+        )
+        try await verifyAppPush(
+            repositoryURL: repositoryURL,
+            target: "main",
+            expectedUpstream: "origin/main"
+        )
         try git(["switch", "--create", "feature/push-preview"], in: repositoryURL)
 
         try Data("first\n".utf8).write(to: repositoryURL.appendingPathComponent("Shared.swift"))
@@ -75,14 +86,11 @@ enum VerifyGitPushPreparation {
 
         let branchBeforePush = try gitOutput(["branch", "--show-current"], in: repositoryURL)
         let targetBranch = "review/push-preview"
-        let outcome = try await SystemGitRepositoryOperator().push(
+        try await verifyAppPush(
             repositoryURL: repositoryURL,
-            localBranch: preparation.localBranch,
-            remote: preparation.remote,
-            remoteBranch: targetBranch,
-            setUpstream: true
+            target: targetBranch,
+            expectedUpstream: "origin/\(targetBranch)"
         )
-        try require(outcome == .pushed, "Creating the remote Branch was not reported as a Push.")
         let branchAfterPush = try gitOutput(["branch", "--show-current"], in: repositoryURL)
         let upstream = try gitOutput(["rev-parse", "--abbrev-ref", "@{upstream}"], in: repositoryURL)
         let remoteTip = try gitOutput(["rev-parse", "refs/remotes/origin/\(targetBranch)"], in: repositoryURL)
@@ -90,6 +98,68 @@ enum VerifyGitPushPreparation {
         try require(branchBeforePush == branchAfterPush, "Push changed the current local Branch.")
         try require(upstream == "origin/\(targetBranch)", "New remote Branch was not configured as upstream.")
         try require(remoteTip == localTip, "Remote Branch does not point to the local Branch tip.")
+
+        try git(["branch", "--unset-upstream"], in: repositoryURL)
+        try await verifyAppPush(
+            repositoryURL: repositoryURL,
+            target: targetBranch,
+            expectedUpstream: "origin/\(targetBranch)",
+            retryAfterFailure: true
+        )
+    }
+
+    private static func verifyAppPush(
+        repositoryURL: URL,
+        target: String,
+        expectedUpstream: String,
+        retryAfterFailure: Bool = false
+    ) async throws {
+        let root = repositoryURL.deletingLastPathComponent()
+        let repository = RegisteredRepository(
+            displayName: "repository",
+            relativePath: repositoryURL.lastPathComponent,
+            isPinned: false
+        )
+        let state = AppState(
+            workspace: WorkspaceSummary(name: "Push verification", path: root.path),
+            repositories: [repository],
+            selectedRepositoryID: repository.id,
+            gitRepositoryOperator: RetryingPushOperator(failsFirstPush: retryAfterFailure),
+            restoresWorkspaceOnLaunch: false
+        )
+        state.selectRepositoryContext(repository.id)
+        let preparation = try await state.pushPreparation(targetRemoteBranch: target)
+        if preparation.setsUpstream {
+            try require(preparation.canPush, "Push must allow establishing a missing upstream even without new commits.")
+        }
+        let succeeded = await state.push(preparation)
+        if retryAfterFailure {
+            try require(!succeeded, "The first Push should fail before retry.")
+            guard case .failed(let context, _) = state.gitRemoteOperationState else {
+                throw VerificationError(message: "Push failure context was not retained.")
+            }
+            try require(context.pushSetsUpstream == preparation.setsUpstream, "Retry lost upstream policy.")
+            try require(context.pushCreatesRemoteBranch == preparation.createsRemoteBranch, "Retry lost remote creation state.")
+            await state.retryGitRemoteOperation()
+            try require(
+                state.gitRemoteOperationState.context?.pushCreatesRemoteBranch == preparation.createsRemoteBranch,
+                "Retry confused remote creation with upstream setup."
+            )
+            switch state.gitRemoteOperationState {
+            case .succeeded, .noChangesToPush:
+                break
+            default:
+                throw VerificationError(message: "Push retry failed: \(state.gitRemoteOperationState)")
+            }
+        } else {
+            try require(succeeded, "App Push to \(target) failed: \(String(describing: state.gitRemoteOperationState))")
+        }
+        let upstream = try gitOutput(["rev-parse", "--abbrev-ref", "@{upstream}"], in: repositoryURL)
+        try require(
+            upstream == expectedUpstream,
+            "Push to \(target) changed upstream: expected \(expectedUpstream), got \(upstream)."
+        )
+        print("App Push to \(target): upstream \(upstream)")
     }
 
     private static func verifyRendering() async throws {
@@ -286,6 +356,7 @@ private struct PushRenderingReader: GitRepositoryReading {
             targetRemoteBranch: targetRemoteBranch ?? "feature/example",
             remoteBranches: ["feature/example", "main", "release/2026.08"],
             targetExists: targetRemoteBranch != "feature/new-remote",
+            setsUpstream: false,
             commits: commits,
             blockingMessage: nil
         )
@@ -305,4 +376,44 @@ private actor PushRenderingOperator: GitRepositoryOperating {
     func createCommit(repositoryURL: URL, message: String) async throws -> GitCreatedCommit { GitCreatedCommit(hash: "created") }
     func pushCurrentBranch(repositoryURL: URL) async throws {}
     func switchBranch(repositoryURL: URL, branch: GitBranch) async throws {}
+}
+
+private actor RetryingPushOperator: GitRepositoryOperating {
+    private var failsFirstPush: Bool
+
+    init(failsFirstPush: Bool) {
+        self.failsFirstPush = failsFirstPush
+    }
+
+    func createCommit(repositoryURL: URL, message: String) async throws -> GitCreatedCommit {
+        throw VerificationError(message: "Unexpected Commit in Push verification.")
+    }
+
+    func pushCurrentBranch(repositoryURL: URL) async throws {
+        throw VerificationError(message: "Push verification must use an explicit target.")
+    }
+
+    func switchBranch(repositoryURL: URL, branch: GitBranch) async throws {
+        throw VerificationError(message: "Unexpected Branch switch in Push verification.")
+    }
+
+    func push(
+        repositoryURL: URL,
+        localBranch: String,
+        remote: String,
+        remoteBranch: String,
+        setUpstream: Bool
+    ) async throws -> GitPushOutcome {
+        if failsFirstPush {
+            failsFirstPush = false
+            throw VerificationError(message: "Simulated Push failure before retry.")
+        }
+        return try await SystemGitRepositoryOperator().push(
+            repositoryURL: repositoryURL,
+            localBranch: localBranch,
+            remote: remote,
+            remoteBranch: remoteBranch,
+            setUpstream: setUpstream
+        )
+    }
 }

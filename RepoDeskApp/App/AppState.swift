@@ -1557,7 +1557,8 @@ final class AppState {
                     remote: remote,
                     targetRemoteBranch: target,
                     remoteBranches: [],
-                    targetExists: !context.pushSetsUpstream,
+                    targetExists: !context.pushCreatesRemoteBranch,
+                    setsUpstream: context.pushSetsUpstream,
                     commits: [],
                     blockingMessage: nil
                 )
@@ -2010,7 +2011,8 @@ final class AppState {
             branch: preparation.localBranch,
             pushRemote: preparation.remote,
             pushTargetBranch: preparation.targetRemoteBranch,
-            pushSetsUpstream: preparation.createsRemoteBranch
+            pushSetsUpstream: preparation.setsUpstream,
+            pushCreatesRemoteBranch: preparation.createsRemoteBranch
         )
         branchOperationErrorMessage = nil
         branchOperationStatusMessage = nil
@@ -2022,7 +2024,7 @@ final class AppState {
                 localBranch: preparation.localBranch,
                 remote: preparation.remote,
                 remoteBranch: preparation.targetRemoteBranch,
-                setUpstream: preparation.createsRemoteBranch
+                setUpstream: preparation.setsUpstream
             )
         } catch {
             guard gitRemoteOperationState == .running(context) else { return false }
@@ -2033,7 +2035,7 @@ final class AppState {
         guard gitRemoteOperationState == .running(context) else { return false }
         await refreshAfterGitRemoteOperation(repository)
         guard gitRemoteOperationState == .running(context) else { return false }
-        if outcome == .upToDate && !preparation.createsRemoteBranch {
+        if outcome == .upToDate && !preparation.createsRemoteBranch && !preparation.setsUpstream {
             setGitRemoteOperationState(.noChangesToPush(context))
         } else {
             setGitRemoteOperationState(
