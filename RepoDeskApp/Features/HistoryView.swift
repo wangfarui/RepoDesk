@@ -743,7 +743,9 @@ struct HistoryView: View {
                         ignoresWhitespace: appState.ignoresWhitespaceInDiff,
                         toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
                         jumpToSource: { line in
-                            appState.jumpToSource(repositoryID: repository.id, path: file.path, line: line)
+                            appState.jumpToSource(
+                                repositoryID: repository.id, path: file.path, line: line, highlightsLine: true
+                            )
                         },
                         blame: historyBlameAnnotations,
                         toggleBlame: historyBlameToggle,
@@ -758,7 +760,9 @@ struct HistoryView: View {
                         ignoresWhitespace: appState.ignoresWhitespaceInDiff,
                         toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
                         jumpToSource: { line in
-                            appState.jumpToSource(repositoryID: repository.id, path: file.path, line: line)
+                            appState.jumpToSource(
+                                repositoryID: repository.id, path: file.path, line: line, highlightsLine: true
+                            )
                         },
                         lockedPresentation: .sideBySide,
                         oldBlame: historyBlameAnnotations[.target],

@@ -4993,7 +4993,8 @@ final class AppState {
     func jumpToSource(
         repositoryID: RegisteredRepository.ID,
         path: String,
-        line: Int?
+        line: Int?,
+        highlightsLine: Bool = false
     ) {
         guard let repository = repositories.first(where: { $0.id == repositoryID }),
               let repositoryURL = repositoryURL(for: repository) else {
@@ -5006,6 +5007,10 @@ final class AppState {
             return
         }
         selectFile(fileURL, line: line)
+        if highlightsLine, let line, line > 0 {
+            if showsMarkdownPreview { setMarkdownPreview(false) }
+            selectedSourceNavigationRequest = NativeTextNavigationRequest(line: line, highlightsLine: true)
+        }
         selectSection(.files)
     }
 

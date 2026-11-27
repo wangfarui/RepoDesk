@@ -78,6 +78,7 @@ enum VerifyFileNavigationHistory {
         try verifyClosedFileReopens(root: root, files: files)
         try verifyDeletedFileIsSkipped(root: root, files: files)
         try verifyMouseButtons()
+        try await verifyHistoryJumpHighlight(root: root, files: files)
         try await verifyTemporaryFontSizes(root: root, files: files)
         print("File navigation history verification passed")
     }
@@ -165,6 +166,51 @@ enum VerifyFileNavigationHistory {
 
         try require(state.navigateFileBack(), "History stopped at a deleted file")
         try requireLocation(state, file: files[0], line: 3)
+    }
+
+    private static func verifyHistoryJumpHighlight(root: URL, files: [URL]) async throws {
+        let repository = RegisteredRepository(displayName: "Fixture", relativePath: ".", isPinned: false)
+        let state = AppState(
+            workspace: WorkspaceSummary(url: root),
+            repositories: [repository],
+            selectedRepositoryID: repository.id,
+            selectedSection: .history,
+            windowStateStore: NavigationWindowStateStore(),
+            javaLanguageProvider: NavigationJavaLanguageProvider(),
+            restoresWorkspaceOnLaunch: false
+        )
+        let source = files[0]
+        let markdown = files[2]
+        state.opensMarkdownInPreview = true
+
+        state.jumpToSource(repositoryID: repository.id, path: source.lastPathComponent, line: 1, highlightsLine: true)
+        try await waitUntil { !state.isLoadingDocument }
+        try requireLocation(state, file: source, line: 1)
+        try require(state.selectedSection == .files, "History jump did not open Files")
+        let firstRequest = state.selectedSourceNavigationRequest
+        try require(firstRequest?.highlightsLine == true, "File loading lost the History highlight")
+
+        state.selectSection(.history)
+        state.jumpToSource(repositoryID: repository.id, path: source.lastPathComponent, line: 1, highlightsLine: true)
+        try require(state.selectedSourceNavigationRequest?.highlightsLine == true
+                    && state.selectedSourceNavigationRequest?.id != firstRequest?.id,
+                    "Jumping to the same History line did not issue a fresh highlight")
+
+        if let request = state.selectedSourceNavigationRequest {
+            state.clearSelectedSourceNavigationRequest(request.id)
+        }
+        state.jumpToSource(repositoryID: repository.id, path: source.lastPathComponent, line: nil)
+        try require(state.selectedSourceNavigationRequest == nil, "File-only jump created a highlight")
+
+        state.jumpToSource(repositoryID: repository.id, path: markdown.lastPathComponent, line: 1)
+        try await waitUntil { !state.isLoadingDocument }
+        try require(state.showsMarkdownPreview, "Ordinary jump did not respect Markdown preview")
+        try require(state.selectedSourceNavigationRequest?.highlightsLine == false, "Ordinary jump requested a History highlight")
+        state.selectSection(.history)
+        state.jumpToSource(repositoryID: repository.id, path: markdown.lastPathComponent, line: 1, highlightsLine: true)
+        try require(!state.showsMarkdownPreview && state.selectedSourceNavigationRequest?.highlightsLine == true,
+                    "History jump did not reveal the Markdown source line")
+        print("History jump requests, repeated navigation, and Markdown source verification passed")
     }
 
     private static func verifyMouseButtons() throws {

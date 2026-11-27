@@ -115,16 +115,19 @@ struct NativeTextNavigationRequest: Equatable {
     let id: UUID
     let line: Int
     let range: JavaSourceRange?
+    let highlightsLine: Bool
 
-    init(line: Int, id: UUID = UUID()) {
+    init(line: Int, id: UUID = UUID(), highlightsLine: Bool = false) {
         self.id = id
         self.line = line
         range = nil
+        self.highlightsLine = highlightsLine
     }
 
     init(range: JavaSourceRange, id: UUID = UUID()) {
         self.id = id
         line = range.start.line + 1
         self.range = range
+        highlightsLine = false
     }
 }
