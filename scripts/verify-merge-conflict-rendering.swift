@@ -77,16 +77,7 @@ enum VerifyMergeConflictRendering {
             MergeConflictResolverSheet(appState: state),
             minimumSize: NSSize(width: 780, height: 520)
         )
-        try verifyResizablePresentation(
-            MergeConflictEditorSheet(
-                file: longConflictFile,
-                yoursBranch: "test",
-                theirsBranch: "uat",
-                fontSize: 13,
-                apply: { _ in true }
-            ),
-            minimumSize: NSSize(width: 1100, height: 600)
-        )
+        try verifyResizableEditorPresentation()
         try verifyHorizontalScrollingPerformance()
         print("Merge conflict rendering verification passed")
     }
@@ -153,6 +144,106 @@ enum VerifyMergeConflictRendering {
             throw VerificationError(message: "Resizing replaced the presented conflict sheet.")
         }
         print("Merge conflict sheet configuration and flexible layout passed (minimum \(minimumSize))")
+    }
+
+    private static func verifyResizableEditorPresentation() throws {
+        let mainWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1_400, height: 850),
+                                  styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        let listWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 520),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+        for window in [mainWindow, listWindow] {
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0.01
+            window.animationBehavior = .none
+        }
+        mainWindow.beginSheet(listWindow)
+        let presenter = MergeConflictEditorWindowController()
+        presenter.parentWindow = listWindow
+        defer {
+            presenter.close()
+            mainWindow.endSheet(listWindow)
+            listWindow.close()
+            mainWindow.close()
+        }
+
+        var closeCount = 0
+        func openEditor() {
+            presenter.present(MergeConflictEditorSheet(
+                file: longConflictFile, yoursBranch: "test", theirsBranch: "uat", fontSize: 13,
+                apply: { _ in false }, windowController: presenter
+            ), onClose: { closeCount += 1 })
+            presenter.window?.alphaValue = 0.01
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+        }
+        func paneSize(in view: NSView) -> NSSize? {
+            descendants(of: view).compactMap { $0 as? MergeCanvasView }.first?.frame.size
+        }
+
+        openEditor()
+        guard let window = presenter.window, let content = window.contentView,
+              let hosting = window.contentViewController as? NSHostingController<MergeConflictEditorSheet>,
+              window.parent === listWindow, window.sheetParent == nil,
+              window.styleMask.contains(.resizable),
+              window.contentMinSize == MergeConflictEditorWindowController.minimumContentSize,
+              window.contentMaxSize.width > 1_100, window.contentMaxSize.height > 600 else {
+            throw VerificationError(message: "Conflict editor did not open as a resizable window above the conflict list.")
+        }
+        let hasScreen = !NSScreen.screens.isEmpty
+        func resize(to size: NSSize) throws -> NSSize {
+            window.setContentSize(size)
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
+            let actual = window.contentRect(forFrameRect: window.frame).size
+            guard window.contentView === content, actual.width == size.width,
+                  !hasScreen || actual.height == size.height else {
+                throw VerificationError(message: "Conflict window could not resize to \(size): \(actual).")
+            }
+            // AppKit pins the native height when no display is available to the verifier.
+            if !hasScreen {
+                let fitted = hosting.sizeThatFits(in: size)
+                guard fitted.width <= size.width + 1, fitted.height <= size.height + 1 else {
+                    throw VerificationError(message: "Conflict editor content did not fit \(size): \(fitted).")
+                }
+            }
+            content.layoutSubtreeIfNeeded()
+            guard let pane = paneSize(in: content) else {
+                throw VerificationError(message: "Resizing replaced the conflict editor.")
+            }
+            return pane
+        }
+        let smallerSize = NSSize(width: 940, height: 500)
+        let smallerPane = try resize(to: smallerSize)
+        let largerPane = try resize(to: NSSize(width: 1_100, height: 600))
+        guard largerPane.width > smallerPane.width + 150,
+              !hasScreen || largerPane.height > smallerPane.height + 90 else {
+            throw VerificationError(message: "Resizing the conflict window did not resize its editing area.")
+        }
+        _ = try resize(to: smallerSize)
+        let rememberedSize = window.contentRect(forFrameRect: window.frame).size
+
+        window.performClose(nil)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        guard presenter.window == nil, closeCount == 1, listWindow.sheetParent === mainWindow else {
+            throw VerificationError(message: "Closing a clean editor did not return to the conflict list.")
+        }
+        openEditor()
+        guard let reopened = presenter.window,
+              let reopenedContent = reopened.contentView,
+              let canvas = descendants(of: reopenedContent).compactMap({ $0 as? MergeCanvasView }).first,
+              let coordinator = canvas.coordinator,
+              reopened.contentRect(forFrameRect: reopened.frame).size == rememberedSize else {
+            throw VerificationError(message: "Next conflict did not reuse the editor window size.")
+        }
+        coordinator.texts[1].insertText("edited\n", replacementRange: NSRange(location: 0, length: 0))
+        guard coordinator.parent.state.document.result.hasPrefix("edited\n") else {
+            throw VerificationError(message: "Editing the reopened result did not update the merge document.")
+        }
+        reopened.performClose(nil)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        guard presenter.window === reopened, closeCount == 1 else {
+            throw VerificationError(message: "Native window close discarded an unsaved merge result.")
+        }
+        let resizeCheck = hasScreen ? "native width and height" : "native width and headless vertical layout"
+        print("Conflict editor window passed (\(resizeCheck), smaller minimum, close protection and size across files)")
     }
 
     private static var longConflictFile: GitConflictFile {
@@ -263,9 +354,9 @@ enum VerifyMergeConflictRendering {
               let source = panes.first(where: { $0.identifier?.rawValue.contains(".yours.") == true }),
               let resultPane = panes.first(where: { $0.identifier?.rawValue.contains(".result.") == true }),
               let theirsPane = panes.first(where: { $0.identifier?.rawValue.contains(".theirs.") == true }),
-              let yoursText = source.documentView as? NSTextView,
-              let resultText = resultPane.documentView as? NSTextView,
-              let theirsText = theirsPane.documentView as? NSTextView else {
+              let yoursText = descendants(of: source).compactMap({ $0 as? MergeCodeTextView }).first,
+              let resultText = descendants(of: resultPane).compactMap({ $0 as? MergeCodeTextView }).first,
+              let theirsText = descendants(of: theirsPane).compactMap({ $0 as? MergeCodeTextView }).first else {
             throw VerificationError(message: "Expected three continuous merge documents.")
         }
         let fixture = conflictFile(totalLineCount: performanceLineCount)
@@ -275,7 +366,7 @@ enum VerifyMergeConflictRendering {
             throw VerificationError(message: "Merge sources or result editability are incorrect.")
         }
         let minimumOffset: CGFloat = 0
-        let maximumOffset = max(minimumOffset, yoursText.frame.maxX - source.contentView.bounds.width)
+        let maximumOffset = max(minimumOffset, (source.documentView?.frame.maxX ?? 0) - source.contentView.bounds.width)
         guard maximumOffset > 100 else {
             throw VerificationError(message: "Merge conflict scrolling fixture did not overflow.")
         }

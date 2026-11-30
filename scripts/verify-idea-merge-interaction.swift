@@ -27,6 +27,82 @@ enum VerifyIdeaMergeInteraction {
         NSApp.run()
     }
 
+    static func verifyLargeFile() async throws {
+        let prefix = (0..<2_250).map { "    // Document context \($0) 每行都可以正常滚动和编辑\n" }.joined()
+        let suffix = (0..<4_250).map { "    // Unchanged trailing context \($0)\n" }.joined()
+        let base = "class Orders {\n" + prefix + "    String order = \"base\";\n" + suffix + "}\n"
+        let ours = base.replacingOccurrences(of: "\"base\"", with: "\"local\"")
+        let theirs = base.replacingOccurrences(of: "\"base\"", with: "\"incoming\"")
+        let document = GitThreeWayMergeDocument(base: base, ours: ours, theirs: theirs, automaticallyApply: false)
+        guard let conflict = document.changes.first(where: \.isConflict) else {
+            throw MergeInteractionFailure(message: "Large document fixture did not produce a conflict")
+        }
+        var file = GitConflictFile(path: "Orders.java", ours: ours, theirs: theirs, result: base, isResolved: false, base: base)
+        file.mergeDocument = document
+        let host = NSHostingController(rootView: MergeConflictEditorSheet(
+            file: file, yoursBranch: "test", theirsBranch: "incoming", fontSize: 13, apply: { _ in true }
+        ))
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1440, height: 820),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0.01
+        window.contentViewController = host
+        window.orderBack(nil)
+        defer { window.contentViewController = nil; window.close() }
+        func render() { host.view.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
+        settle(host.view)
+        guard let canvas = descendants(host.view).compactMap({ $0 as? MergeCanvasView }).first,
+              let coordinator = canvas.coordinator else { throw MergeInteractionFailure(message: "Large document canvas missing") }
+        let text = coordinator.texts[1]
+        let state = coordinator.parent.state
+        let range = NSRange(location: conflict.resultRange.start + 4, length: 1)
+        var inputTimes: [Double] = []
+        for index in 0..<12 {
+            let value = index.isMultiple(of: 2) ? "x" : "y"
+            let start = DispatchTime.now()
+            text.insertText(value, replacementRange: range)
+            render()
+            inputTimes.append(Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6)
+            try require((state.document.result as NSString).substring(with: range) == value, "Native edit did not update the merge result")
+        }
+        try require(inputTimes.sorted()[inputTimes.count / 2] < 250, "Large merge editor exceeded 250 ms per keystroke: \(inputTimes)")
+        state.change { $0 = document }
+        settle(host.view)
+        coordinator.perform(conflict.id, pane: 0, action: "Accept")
+        try require(text.string == ours && state.document.result == ours, "Large document accepted the wrong text")
+        state.undoManager.undo()
+        settle(host.view)
+        try require(text.string == base && state.document == document, "Large document undo did not restore text and conflict state")
+
+        text.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: range)
+        try require(text.hasMarkedText() && state.document.result == base, "Provisional IME text reached the model")
+        text.insertText("中", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await waitUntil(host.view, "Committed IME text did not reach the model") {
+            state.document.result == (base as NSString).replacingCharacters(in: range, with: "中")
+        }
+        try require(coordinator.texts[0].string == ours && coordinator.texts[2].string == theirs, "Editing Result changed a source pane")
+
+        coordinator.settings.softWrap = true
+        settle(host.view)
+        guard let wrapWidth = text.textContainer?.containerSize.width else {
+            throw MergeInteractionFailure(message: "Soft wrap text container missing")
+        }
+        try require(wrapWidth < canvas.bounds.width, "Soft wrap did not configure the text container")
+        let anchor = coordinator.viewportLines(1).lowerBound
+        canvas.viewWillStartLiveResize()
+        let widthBefore = canvas.bounds.width
+        window.setContentSize(NSSize(width: 1200, height: 760))
+        host.view.frame.size = NSSize(width: 1200, height: 760)
+        render()
+        try require(canvas.bounds.width != widthBefore && text.textContainer?.containerSize.width == wrapWidth,
+                    "Dragging reflowed wrapped text or failed to resize the panes")
+        canvas.viewDidEndLiveResize()
+        settle(host.view)
+        try require(text.textContainer?.containerSize.width != wrapWidth, "Wrapping did not catch up after resizing")
+        try require(abs(coordinator.viewportLines(1).lowerBound - anchor) <= 2, "Wrapped resizing lost the visible line")
+        print("Large merge interaction passed (6,500 lines, native edits, acceptance, undo, IME and deferred soft wrap)")
+    }
+
     static func main() async throws {
         _ = NSApplication.shared
         let preview = !CommandLine.arguments.contains("--verify")
@@ -162,6 +238,10 @@ enum VerifyIdeaMergeInteraction {
         print("Inline merge Blame passed (three-pane toggle, incoming attribution, stale result protection and undo refresh)")
         print("IDEA merge interaction passed (block-local actions, independent selection, Ctrl+Click, undo/redo, source immutability, context menu, scroll and viewport clipping)")
         if preview { runPreview() }
-        else { window.contentViewController = nil; window.close() }
+        else {
+            window.contentViewController = nil
+            window.close()
+            try await verifyLargeFile()
+        }
     }
 }

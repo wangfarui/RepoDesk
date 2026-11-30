@@ -3,25 +3,24 @@ import SwiftUI
 
 private struct MergeConflictResizableSheet: NSViewRepresentable {
     let minimumSize: NSSize
-    var title: String? = nil
+    let onWindowReady: (NSWindow) -> Void
 
     func makeNSView(context: Context) -> MergeConflictSheetWindowView {
-        MergeConflictSheetWindowView(minimumSize: minimumSize, title: title)
+        MergeConflictSheetWindowView(minimumSize: minimumSize)
     }
 
     func updateNSView(_ nsView: MergeConflictSheetWindowView, context: Context) {
-        nsView.title = title
+        nsView.onWindowReady = onWindowReady
         nsView.configureSheetWindow()
     }
 }
 
 private final class MergeConflictSheetWindowView: NSView {
     private let minimumSize: NSSize
-    var title: String?
+    var onWindowReady: ((NSWindow) -> Void)?
 
-    init(minimumSize: NSSize, title: String?) {
+    init(minimumSize: NSSize) {
         self.minimumSize = minimumSize
-        self.title = title
         super.init(frame: .zero)
     }
 
@@ -36,7 +35,7 @@ private final class MergeConflictSheetWindowView: NSView {
         // Wait until SwiftUI has attached and configured the sheet. Never change its parent window.
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, window.sheetParent != nil else { return }
-            if let title = self.title { window.title = title; window.titleVisibility = .visible }
+            self.onWindowReady?(window)
             if !window.styleMask.contains(.resizable) {
                 window.styleMask.insert(.resizable)
             }
@@ -48,12 +47,77 @@ private final class MergeConflictSheetWindowView: NSView {
 }
 
 @MainActor
+final class MergeConflictEditorWindowController: NSObject, NSWindowDelegate {
+    static let minimumContentSize = NSSize(width: 900, height: 480)
+
+    weak var parentWindow: NSWindow?
+    private(set) var window: NSWindow?
+    var requestClose: (() -> Void)?
+    private var didClose: (() -> Void)?
+    private var preferredSize = NSSize(width: 1_240, height: 720)
+
+    func present(_ editor: MergeConflictEditorSheet, onClose: @escaping () -> Void) {
+        guard window == nil else { return }
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: preferredSize),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let hosting = NSHostingController(rootView: editor)
+        // Honor the content minimum without imposing SwiftUI's ideal or maximum size.
+        hosting.sizingOptions = [.minSize]
+        window.contentViewController = hosting
+        window.contentMinSize = Self.minimumContentSize
+        window.title = "Merge \(editor.file.path)"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        self.window = window
+        didClose = onClose
+        parentWindow?.addChildWindow(window, ordered: .above)
+        window.makeKeyAndOrderFront(nil)
+
+        if let visibleFrame = (parentWindow?.screen ?? NSScreen.main)?.visibleFrame {
+            let available = window.contentRect(forFrameRect: visibleFrame).size
+            window.setContentSize(NSSize(width: min(preferredSize.width, available.width),
+                                         height: min(preferredSize.height, available.height)))
+            window.setFrameOrigin(NSPoint(x: visibleFrame.midX - window.frame.width / 2,
+                                          y: visibleFrame.midY - window.frame.height / 2))
+        } else {
+            window.setContentSize(preferredSize)
+            window.center()
+        }
+    }
+
+    func close() { window?.close() }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        requestClose?()
+        return false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        preferredSize = closing.contentRect(forFrameRect: closing.frame).size
+        closing.parent?.removeChildWindow(closing)
+        closing.contentViewController = nil
+        window = nil
+        requestClose = nil
+        let completion = didClose
+        didClose = nil
+        DispatchQueue.main.async { completion?() }
+    }
+}
+
+@MainActor
 struct MergeConflictResolverSheet: View {
     @Bindable var appState: AppState
     @State private var selectedPaths = Set<String>()
     @State private var mergeQueue: [String] = []
     @State private var groupsFilesByDirectory = false
-    @State private var editorSelection: MergeConflictEditorSelection?
+    @State private var editorWindow = MergeConflictEditorWindowController()
+    @State private var isShowingEditor = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -133,37 +197,19 @@ struct MergeConflictResolverSheet: View {
             minHeight: 520, idealHeight: 520, maxHeight: .infinity
         )
         .background(Color(nsColor: .windowBackgroundColor))
-        .background(MergeConflictResizableSheet(minimumSize: NSSize(width: 780, height: 520)))
+        .background(MergeConflictResizableSheet(minimumSize: NSSize(width: 780, height: 520)) { editorWindow.parentWindow = $0 })
+        .disabled(isShowingEditor)
         .interactiveDismissDisabled(true)
         .onAppear { selectFirstFileIfNeeded() }
+        .onDisappear {
+            mergeQueue.removeAll()
+            editorWindow.close()
+        }
         .onChange(of: visibleFilePaths) { _, _ in
             selectFirstFileIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await appState.reloadMergeSession() }
-        }
-        .sheet(item: $editorSelection, onDismiss: showNextQueuedFile) { selection in
-            MergeConflictEditorSheet(
-                file: selection.file,
-                yoursBranch: targetBranchName,
-                theirsBranch: appState.mergeSourceBranch ?? "Incoming Branch",
-                fontSize: appState.fileContentFontSize,
-                apply: { document in
-                    await appState.resolveConflict(path: selection.file.path, result: document.result, document: document)
-                },
-                saveProgress: { document in
-                    await appState.saveConflictProgress(path: selection.file.path, result: document.result, document: document)
-                },
-                loadBlame: { result, includeSources in
-                    try await appState.blameForMergeConflict(
-                        file: selection.file,
-                        resultContent: result,
-                        includeSources: includeSources
-                    )
-                },
-                operationError: { appState.branchOperationErrorMessage },
-                acceptFile: { side in await appState.acceptConflictFile(path: selection.file.path, side: side) }
-            )
         }
     }
 
@@ -287,7 +333,7 @@ struct MergeConflictResolverSheet: View {
 
     private func presentEditor() {
         let files = selectedFiles
-        guard !files.isEmpty, files.allSatisfy({ !$0.isBinary && $0.unsupportedReason == nil }) else { return }
+        guard !isShowingEditor, !files.isEmpty, files.allSatisfy({ !$0.isBinary && $0.unsupportedReason == nil }) else { return }
         mergeQueue = files.map(\.path)
         showNextQueuedFile()
     }
@@ -295,11 +341,32 @@ struct MergeConflictResolverSheet: View {
     private func showNextQueuedFile() {
         while !mergeQueue.isEmpty {
             let path = mergeQueue.removeFirst()
-            if let file = appState.conflictFiles.first(where: { $0.path == path }) {
-                editorSelection = MergeConflictEditorSelection(file: file)
-                return
-            }
+            guard let file = appState.conflictFiles.first(where: { $0.path == path }) else { continue }
+            isShowingEditor = true
+            editorWindow.present(
+                MergeConflictEditorSheet(
+                    file: file,
+                    yoursBranch: targetBranchName,
+                    theirsBranch: appState.mergeSourceBranch ?? "Incoming Branch",
+                    fontSize: appState.fileContentFontSize,
+                    apply: { document in
+                        await appState.resolveConflict(path: file.path, result: document.result, document: document)
+                    },
+                    saveProgress: { document in
+                        await appState.saveConflictProgress(path: file.path, result: document.result, document: document)
+                    },
+                    loadBlame: { result, includeSources in
+                        try await appState.blameForMergeConflict(file: file, resultContent: result, includeSources: includeSources)
+                    },
+                    operationError: { appState.branchOperationErrorMessage },
+                    acceptFile: { side in await appState.acceptConflictFile(path: file.path, side: side) },
+                    windowController: editorWindow
+                ),
+                onClose: showNextQueuedFile
+            )
+            return
         }
+        isShowingEditor = false
     }
 
     private func fileName(_ path: String) -> String {
@@ -319,12 +386,6 @@ private struct MergeConflictFileGroup: Identifiable {
     var id: String { directory }
 }
 
-private struct MergeConflictEditorSelection: Identifiable {
-    let file: GitConflictFile
-
-    var id: String { file.path }
-}
-
 @MainActor
 struct MergeConflictEditorSheet: View {
     let file: GitConflictFile
@@ -336,6 +397,7 @@ struct MergeConflictEditorSheet: View {
     let loadBlame: @MainActor (String, Bool) async throws -> GitMergeConflictBlame
     let operationError: () -> String?
     let acceptFile: ((GitConflictSide) async -> Bool)?
+    private let windowController: MergeConflictEditorWindowController?
     @Environment(\.dismiss) private var dismiss
     @AppStorage("mergeAutomaticallyApplyNonConflicting") private var automaticallyApply = false
     @State private var editor: GitMergeEditorState
@@ -363,10 +425,12 @@ struct MergeConflictEditorSheet: View {
          saveProgress: @escaping (GitThreeWayMergeDocument) async -> Bool = { _ in false },
          loadBlame: @escaping @MainActor (String, Bool) async throws -> GitMergeConflictBlame = { _, _ in GitMergeConflictBlame() },
          operationError: @escaping () -> String? = { nil },
-         acceptFile: ((GitConflictSide) async -> Bool)? = nil) {
+         acceptFile: ((GitConflictSide) async -> Bool)? = nil,
+         windowController: MergeConflictEditorWindowController? = nil) {
         self.file = file; self.yoursBranch = yoursBranch; self.theirsBranch = theirsBranch
         self.fontSize = fontSize; self.apply = apply; self.saveProgress = saveProgress
         self.loadBlame = loadBlame; self.operationError = operationError; self.acceptFile = acceptFile
+        self.windowController = windowController
         let auto = UserDefaults.standard.object(forKey: "mergeAutomaticallyApplyNonConflicting") as? Bool ?? false
         var document = file.mergeDocument ?? GitThreeWayMergeDocument(base: file.base ?? "", ours: file.ours, theirs: file.theirs, automaticallyApply: auto)
         if file.mergeDocument == nil, GitConflictParser.blocks(in: file.result).isEmpty,
@@ -405,17 +469,17 @@ struct MergeConflictEditorSheet: View {
             footer
         }
         .disabled(isApplying)
-        .frame(minWidth: 1100, idealWidth: 1240, maxWidth: .infinity, minHeight: 600, idealHeight: 720, maxHeight: .infinity)
+        .frame(minWidth: MergeConflictEditorWindowController.minimumContentSize.width, idealWidth: 1_240, maxWidth: .infinity,
+               minHeight: MergeConflictEditorWindowController.minimumContentSize.height, idealHeight: 720, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
-        .background(MergeConflictResizableSheet(minimumSize: NSSize(width: 1100, height: 600), title: "Merge \(file.path)"))
-        .interactiveDismissDisabled(true)
+        .onAppear { windowController?.requestClose = cancel }
         .alert("Apply Changes", isPresented: $confirmsApply) {
             Button("Continue Merge", role: .cancel) { }
             Button("Apply Changes and Mark Resolved") { submit() }
         } message: { Text("There are \(editor.document.unresolvedChangeCount) changes and \(editor.document.unresolvedConflictCount) conflicts left unprocessed. Apply the current result and mark the file resolved?") }
         .alert("Cancel Merge", isPresented: $confirmsCancel) {
             Button("Continue Merge", role: .cancel) { }
-            Button("Discard Changes and Cancel Merge", role: .destructive) { dismiss() }
+            Button("Discard Changes and Cancel Merge", role: .destructive) { closeEditor() }
         } message: { Text("There are unsaved changes in the result file. Discard changes and cancel merge anyway?") }
         .alert("Discard Changes?", isPresented: $confirmsWholeSide) {
             Button("Continue Merge", role: .cancel) { pendingWholeSide = nil }
@@ -563,8 +627,12 @@ struct MergeConflictEditorSheet: View {
     }
     private func navigate(_ direction: Int) { if let id = adjacent(direction) { selectedID = id } }
     private func cancel() {
+        guard !isApplying, comparison == nil else { return }
         editor.commitPendingText?()
-        if editor.document != initialDocument { confirmsCancel = true } else { dismiss() }
+        if editor.document != initialDocument { confirmsCancel = true } else { closeEditor() }
+    }
+    private func closeEditor() {
+        if let windowController { windowController.close() } else { dismiss() }
     }
     private func acceptWhole(_ side: GitConflictSide) {
         editor.commitPendingText?()
@@ -581,7 +649,7 @@ struct MergeConflictEditorSheet: View {
             let success: Bool
             if let side, let acceptFile { success = await acceptFile(side) } else { success = await apply(document) }
             isApplying = false
-            if success { dismiss() } else { errorMessage = operationError() ?? "Cannot apply the merge result. Refresh the file and try again." }
+            if success { closeEditor() } else { errorMessage = operationError() ?? "Cannot apply the merge result. Refresh the file and try again." }
         }
     }
     private func setWhitespace(_ policy: GitMergeWhitespacePolicy) {

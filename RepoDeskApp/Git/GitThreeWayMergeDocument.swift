@@ -11,6 +11,72 @@ struct GitMergeTextRange: Equatable, Codable, Sendable {
     var nsRange: NSRange { NSRange(location: start, length: length) }
 }
 
+struct GitMergeResultEdit {
+    let original: NSRange
+    let replacement: NSRange
+
+    init?(from result: String, to text: String, range: NSRange, replacement value: String) {
+        let source = result as NSString
+        guard range.location <= source.length, range.length <= source.length - range.location,
+              Self.sameText(source.replacingCharacters(in: range, with: value), text),
+              let trimmed = Self(from: source.substring(with: range), to: value) else { return nil }
+        original = NSRange(location: range.location + trimmed.original.location, length: trimmed.original.length)
+        replacement = NSRange(location: range.location + trimmed.replacement.location, length: trimmed.replacement.length)
+    }
+
+    init?(from result: String, to text: String) {
+        guard !Self.sameText(result, text) else { return nil }
+        let old = Self.codeUnits(result), new = Self.codeUnits(text)
+        let shorter = min(old.count, new.count)
+        var prefix = Self.matchingUnits(old, new, limit: shorter, fromEnd: false)
+        // Avoid splitting a surrogate pair in a replacement range.
+        if prefix > 0, prefix < old.count, (0xDC00...0xDFFF).contains(old[prefix]) { prefix -= 1 }
+        var suffix = Self.matchingUnits(old, new, limit: shorter - prefix, fromEnd: true)
+        if suffix > 0, suffix < old.count - prefix,
+           (0xDC00...0xDFFF).contains(old[old.count - suffix]) { suffix -= 1 }
+        let end = old.count - suffix, newEnd = new.count - suffix
+        original = NSRange(location: prefix, length: end - prefix)
+        replacement = NSRange(location: prefix, length: newEnd - prefix)
+    }
+
+    static func sameText(_ lhs: String, _ rhs: String) -> Bool {
+        (lhs as NSString).isEqual(rhs as NSString)
+    }
+
+    private static func matchingUnits(_ lhs: [UInt16], _ rhs: [UInt16], limit: Int, fromEnd: Bool) -> Int {
+        lhs.withUnsafeBufferPointer { left in
+            rhs.withUnsafeBufferPointer { right in
+                guard let a = left.baseAddress, let b = right.baseAddress else { return 0 }
+                let block = 256
+                var count = 0
+                while count + block <= limit {
+                    let lhsStart = fromEnd ? left.count - count - block : count
+                    let rhsStart = fromEnd ? right.count - count - block : count
+                    guard memcmp(a + lhsStart, b + rhsStart, block * MemoryLayout<UInt16>.stride) == 0 else { break }
+                    count += block
+                }
+                while count < limit {
+                    let lhsIndex = fromEnd ? left.count - count - 1 : count
+                    let rhsIndex = fromEnd ? right.count - count - 1 : count
+                    guard left[lhsIndex] == right[rhsIndex] else { break }
+                    count += 1
+                }
+                return count
+            }
+        }
+    }
+
+    private static func codeUnits(_ value: String) -> [UInt16] {
+        let source = value as NSString
+        return Array(unsafeUninitializedCapacity: source.length) { buffer, count in
+            if let start = buffer.baseAddress {
+                source.getCharacters(start, range: NSRange(location: 0, length: source.length))
+            }
+            count = source.length
+        }
+    }
+}
+
 struct GitMergeChange: Equatable, Codable, Sendable, Identifiable {
     let id: Int
     var baseRange: GitMergeTextRange
@@ -204,19 +270,11 @@ struct GitThreeWayMergeDocument: Equatable, Codable, Sendable {
     /// Updates tracking ranges for arbitrary, continuous edits. When an edit
     /// crosses multiple changes, combine them into one pending decision so a
     /// later arrow never applies to overlapping/obsolete ranges.
-    mutating func editResult(_ text: String) {
-        guard text != result else { return }
-        let old = Array(result.utf16), new = Array(text.utf16)
-        var prefix = 0
-        while prefix < min(old.count, new.count), old[prefix] == new[prefix] { prefix += 1 }
-        // Avoid splitting a surrogate pair in a replacement range.
-        if prefix > 0, prefix < old.count, (0xDC00...0xDFFF).contains(old[prefix]) { prefix -= 1 }
-        var suffix = 0
-        while suffix < min(old.count, new.count) - prefix,
-              old[old.count - suffix - 1] == new[new.count - suffix - 1] { suffix += 1 }
-        if suffix > 0, suffix < old.count - prefix,
-           (0xDC00...0xDFFF).contains(old[old.count - suffix]) { suffix -= 1 }
-        let end = old.count - suffix, newEnd = new.count - suffix
+    mutating func editResult(_ text: String, using edit: GitMergeResultEdit? = nil) {
+        guard let edit = edit ?? GitMergeResultEdit(from: result, to: text) else { return }
+        let prefix = edit.original.location
+        let end = NSMaxRange(edit.original)
+        let newEnd = NSMaxRange(edit.replacement)
         let touched = changes.indices.filter {
             let r = changes[$0].resultRange
             return (r.start < end && r.end > prefix) || (r.length == 0 && r.start >= prefix && r.start <= end)

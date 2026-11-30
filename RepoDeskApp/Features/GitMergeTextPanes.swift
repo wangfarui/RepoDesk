@@ -11,9 +11,20 @@ final class GitMergeEditorState {
         let previous = document
         var next = previous
         operation(&next)
-        guard next != previous else { return }
+        if next.changes == previous.changes,
+           next.whitespacePolicy == previous.whitespacePolicy,
+           GitMergeResultEdit.sameText(next.result, previous.result),
+           GitMergeResultEdit.sameText(next.base, previous.base),
+           GitMergeResultEdit.sameText(next.ours, previous.ours),
+           GitMergeResultEdit.sameText(next.theirs, previous.theirs) { return }
         replace(next)
     }
+    func editResult(_ source: String, using edit: GitMergeResultEdit) {
+        var next = document
+        next.editResult(source, using: edit)
+        replace(next)
+    }
+
     private func replace(_ value: GitThreeWayMergeDocument) {
         let previous = document
         undoManager.registerUndo(withTarget: self) { $0.replace(previous) }
@@ -77,7 +88,16 @@ struct GitMergeTextPanes: NSViewRepresentable {
         var updating = false, scrolling = false
         var lastSelectedID: Int?
         var nativeSelectionID: Int?
-        var lastStyleKey = ""
+        private var lastFontSize: CGFloat?
+        private var lastCollapsed = false
+        private var lastHighlight: GitMergeHighlight?
+        private var syntaxEnabled = false
+        private var syntaxTasks: [Task<Void, Never>?] = [nil, nil, nil]
+        private var syntaxRevisions = [0, 0, 0]
+        private var visibleChanges: [[GitMergeChange]] = [[], [], []]
+        private var options: [[Int: [String]]] = [[:], [:], [:]]
+        private var resizeAnchors: [Int]?
+        private var pendingEdit: (range: NSRange, replacement: String)?
         var lastDocument: GitThreeWayMergeDocument?
         init(_ parent: GitMergeTextPanes) { self.parent = parent }
 
@@ -101,16 +121,24 @@ struct GitMergeTextPanes: NSViewRepresentable {
                 text.isAutomaticTextReplacementEnabled = false; text.isAutomaticSpellingCorrectionEnabled = false
                 text.isContinuousSpellCheckingEnabled = false; text.allowsUndo = false
                 text.mergeUndoManager = parent.state.undoManager
-                text.isVerticallyResizable = true; text.isHorizontallyResizable = true
+                text.mergeCoordinator = self
+                text.mergePane = pane
+                text.isVerticallyResizable = false
+                text.isHorizontallyResizable = false
                 text.minSize = .zero; text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
                 text.textContainerInset = NSSize(width: 4, height: 6)
                 text.textContainer?.widthTracksTextView = false
                 text.textContainer?.lineFragmentPadding = 0
+                text.layoutManager?.backgroundLayoutEnabled = false
                 text.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
                 text.delegate = self
                 text.wantsLayer = true; text.layer?.masksToBounds = true
                 text.setAccessibilityIdentifier("RepoDesk.MergeConflictEditor.\(["yours", "result", "theirs"][pane]).Text")
-                scroll.documentView = text
+                let documentView = MergePaneDocumentView()
+                documentView.wantsLayer = true
+                documentView.layer?.masksToBounds = true
+                documentView.addSubview(text)
+                scroll.documentView = documentView
                 let gutter = MergeChangeGutter(pane: pane)
                 gutter.coordinator = self
                 canvas.addSubview(scroll); canvas.addSubview(gutter)
@@ -130,40 +158,89 @@ struct GitMergeTextPanes: NSViewRepresentable {
             update()
             return canvas
         }
-        func stop() { NotificationCenter.default.removeObserver(self); parent.state.commitPendingText = nil }
+        func stop() {
+            NotificationCenter.default.removeObserver(self)
+            parent.state.commitPendingText = nil
+            for task in syntaxTasks { task?.cancel() }
+        }
         func commitText() {
             guard texts.count == 3 else { return }
-            texts[1].unmarkText()
-            guard !texts[1].hasMarkedText() else { return }
-            parent.state.change { $0.editResult(texts[1].string) }
+            if texts[1].hasMarkedText() {
+                texts[1].unmarkText()
+                guard !texts[1].hasMarkedText() else { return }
+            }
+            let source = texts[1].string
+            if let edit = GitMergeResultEdit(from: parent.state.document.result, to: source) {
+                parent.state.editResult(source, using: edit)
+            }
         }
-        func update() {
+        func update(resultEdit: GitMergeResultEdit? = nil) {
             guard texts.count == 3 else { return }
             updating = true
             defer { updating = false }
-            texts[1].isEditable = enabled
+            if texts[1].isEditable != enabled { texts[1].isEditable = enabled }
             let document = parent.state.document
             let strings = [document.ours, document.result, document.theirs]
-            let key = "\(parent.fontSize)|\(parent.collapsed)|\(settings.highlight)|\(settings.showLineNumbers)|\(settings.showWhitespaces)|\(settings.showIndentGuides)|\(settings.softWrap)|\(settings.syntaxHighlighting)"
-            if document != lastDocument || key != lastStyleKey {
-                offsets = strings.map(Self.lineOffsets)
-                for pane in 0..<3 {
-                    let text = texts[pane]
-                    if text.string != strings[pane], !text.hasMarkedText() {
-                        let selection = text.selectedRange()
-                        text.string = strings[pane]
-                        text.setSelectedRange(NSRange(location: min(selection.location, (text.string as NSString).length), length: 0))
-                    }
-                    text.navigate = parent.onNavigate
-                    text.expandFold = parent.onExpand
+            let previousStrings = lastDocument.map { [$0.ours, $0.result, $0.theirs] }
+            let fontChanged = lastFontSize != parent.fontSize
+            let collapseChanged = lastCollapsed != parent.collapsed
+            let changesChanged = lastDocument?.changes != document.changes
+            let highlightingChanged = lastHighlight != settings.highlight
+            let syntaxChanged = syntaxEnabled != settings.syntaxHighlighting
+            let rowHeight = ceil(parent.fontSize * 1.5)
+            let attributes = Self.textAttributes(fontSize: parent.fontSize, rowHeight: rowHeight)
+            if offsets.isEmpty { offsets = Array(repeating: [0], count: 3) }
+            for pane in texts.indices {
+                let text = texts[pane]
+                let source = strings[pane]
+                let sourceChanged = previousStrings.map { !GitMergeResultEdit.sameText($0[pane], source) } ?? true
+                text.navigate = parent.onNavigate
+                text.expandFold = parent.onExpand
+                if text.showIndentGuides != settings.showIndentGuides {
                     text.showIndentGuides = settings.showIndentGuides
-                    text.layoutManager?.showsInvisibleCharacters = settings.showWhitespaces
-                    style(pane)
+                    invalidatePaneDisplay(pane)
                 }
-                lastDocument = document; lastStyleKey = key
+                if let layout = text.layoutManager, layout.showsInvisibleCharacters != settings.showWhitespaces {
+                    layout.showsInvisibleCharacters = settings.showWhitespaces
+                }
+                if !text.hasMarkedText() {
+                    if sourceChanged {
+                        let nativeEdit = pane == 1 ? resultEdit : nil
+                        let edit = nativeEdit ?? text.replaceText(with: source, attributes: attributes, isInitial: previousStrings == nil)
+                        let previous = previousStrings?[pane]
+                        offsets[pane] = Self.updatedOffsets(offsets[pane], previous: previous, current: source, edit: edit)
+                        text.updateLineMetrics(offsets[pane], length: (source as NSString).length)
+                    }
+                    if fontChanged || collapseChanged || (parent.collapsed && (changesChanged || sourceChanged)) {
+                        configureGeometry(pane, attributes: attributes)
+                    }
+                    if sourceChanged || syntaxChanged {
+                        scheduleSyntax(for: pane, source: source, enabled: settings.syntaxHighlighting)
+                    }
+                }
+                if sourceChanged || highlightingChanged || changesChanged {
+                    let bandColors = Dictionary<Int, NSColor>(uniqueKeysWithValues: document.changes.compactMap { change in
+                        guard settings.highlight != .none, pending(change, pane: pane) else { return nil }
+                        return (change.id, color(change).withAlphaComponent(0.32))
+                    })
+                    let previousChanges = lastDocument?.changes
+                    let paneChangesChanged = previousChanges?.map { range($0, pane) } != document.changes.map { range($0, pane) }
+                        || text.bandColors != bandColors
+                    if sourceChanged || highlightingChanged || paneChangesChanged || (pane == 1 && changesChanged) {
+                        text.bandColors = bandColors
+                        text.differenceHighlight.invalidate()
+                        invalidatePaneDisplay(pane)
+                    }
+                    if sourceChanged || changesChanged { options[pane].removeAll(keepingCapacity: true) }
+                }
             }
+            lastDocument = document
+            lastFontSize = parent.fontSize
+            lastCollapsed = parent.collapsed
+            lastHighlight = settings.highlight
+            syntaxEnabled = settings.syntaxHighlighting
             updateBlame()
-            layout()
+            layout(refreshDecorations: false)
             if parent.selectedID != lastSelectedID {
                 lastSelectedID = parent.selectedID
                 if parent.selectedID == nativeSelectionID { nativeSelectionID = nil }
@@ -178,7 +255,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
             }
             redrawDecorations()
         }
-        func layout() {
+        func layout(refreshDecorations: Bool = true) {
             guard canvas != nil, scrolls.count == 3 else { return }
             let previous = updating; updating = true
             defer { updating = previous }
@@ -192,72 +269,189 @@ struct GitMergeTextPanes: NSViewRepresentable {
                 let gutterX = pane == 0 ? origin + width - gutterWidth : origin
                 let codeX = pane == 0 ? origin : origin + gutterWidth
                 gutters[pane].frame = NSRect(x: gutterX, y: 0, width: gutterWidth, height: height)
-                scrolls[pane].frame = NSRect(x: codeX, y: 0, width: max(0, width - gutterWidth), height: height)
-                scrolls[pane].tile()
-                texts[pane].fitDocument(wrap: settings.softWrap)
+                let frame = NSRect(x: codeX, y: 0, width: max(0, width - gutterWidth), height: height)
+                if scrolls[pane].frame != frame {
+                    scrolls[pane].frame = frame
+                    scrolls[pane].tile()
+                }
+                texts[pane].fitDocument(wrap: settings.softWrap, deferWrapping: resizeAnchors != nil)
             }
             for side in 0..<2 {
                 dividers[side].frame = NSRect(x: CGFloat(side + 1) * width + CGFloat(side) * 32, y: 0, width: 32, height: height)
             }
+            if refreshDecorations { redrawDecorations() }
+        }
+        func beginLiveResize() {
+            resizeAnchors = settings.softWrap ? texts.indices.map { viewportLines($0).lowerBound } : nil
+        }
+        func finishLiveResize() {
+            guard let anchors = resizeAnchors else { return }
+            resizeAnchors = nil
+            let previous = updating
+            updating = true
+            layout(refreshDecorations: false)
+            for pane in texts.indices where settings.softWrap {
+                let scroll = scrolls[pane]
+                let y = documentY(offsets[pane][min(anchors[pane], offsets[pane].count - 1)], pane)
+                texts[pane].fitDocument(wrap: true, deferWrapping: false)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, y - texts[pane].textContainerInset.height)))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            updating = previous
             redrawDecorations()
         }
-        private func style(_ pane: Int) {
+        private static func updatedOffsets(_ offsets: [Int], previous: String?, current: String, edit: GitMergeResultEdit?) -> [Int] {
+            guard let previous, let edit,
+                  (previous as NSString).rangeOfCharacter(from: .newlines, range: edit.original).location == NSNotFound,
+                  (current as NSString).rangeOfCharacter(from: .newlines, range: edit.replacement).location == NSNotFound else {
+                return SourceLineIndex(text: current).lineStartOffsets
+            }
+            let delta = edit.replacement.length - edit.original.length
+            guard delta != 0 else { return offsets }
+            var updated = offsets
+            let nextLine = line(edit.original.location, offsets) + 1
+            for index in nextLine..<offsets.count { updated[index] += delta }
+            return updated
+        }
+        private static func textAttributes(fontSize: CGFloat, rowHeight: CGFloat) -> [NSAttributedString.Key: Any] {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.minimumLineHeight = rowHeight
+            paragraph.maximumLineHeight = rowHeight
+            return [.font: GitMergeAppearance.codeFont(fontSize), .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph]
+        }
+        private func configureGeometry(_ pane: Int, attributes: [NSAttributedString.Key: Any]) {
             let text = texts[pane]
             guard let storage = text.textStorage else { return }
-            let full = NSRange(location: 0, length: storage.length)
-            let font = GitMergeAppearance.codeFont(parent.fontSize)
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.minimumLineHeight = ceil(parent.fontSize * 1.5)
-            paragraph.maximumLineHeight = ceil(parent.fontSize * 1.5)
             storage.beginEditing()
-            storage.setAttributes([.font: font, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph], range: full)
-            if settings.syntaxHighlighting { GitMergeSyntax.apply(text.string, fileExtension: parent.fileExtension, font: font, to: storage) }
-            text.typingAttributes = [.font: font, .foregroundColor: NSColor.textColor, .paragraphStyle: paragraph]
-            text.bands = []; text.foldMarkers = []
-            var visibleLines = Set<Int>()
-            let document = parent.state.document
-            for change in document.changes {
-                let r = range(change, pane)
-                let start = Self.line(r.start, offsets[pane]), end = Self.line(r.end, offsets[pane])
-                for line in max(0, start - 3)...min(offsets[pane].count - 1, end + 3) { visibleLines.insert(line) }
-                let sideResolved = pane == 1 ? change.isResolved : (pane == 0 ? change.oursState : change.theirsState) != .pending
-                guard !sideResolved, settings.highlight != .none else { continue }
-                let color = color(change)
-                text.bands.append((r, color.withAlphaComponent(0.32)))
-                guard r.length > 0 else { continue }
-                if settings.highlight == .words || settings.highlight == .characters {
-                    let baseText = GitThreeWayMergeDocument.slice(document.base, change.baseRange)
-                    let current = GitThreeWayMergeDocument.slice(text.string, r)
-                    let comparison: String
-                    if pane == 1 {
-                        comparison = change.theirsState == .pending ? document.content(.theirs, change: change) : document.content(.ours, change: change)
-                    } else { comparison = baseText }
-                    for inner in GitMergeSyntax.changedRanges(current, comparedTo: comparison, words: settings.highlight == .words) {
-                        storage.addAttribute(.backgroundColor, value: color.withAlphaComponent(0.8), range: NSRange(location: r.start + inner.location, length: inner.length))
-                    }
+            storage.setAttributes(attributes, range: NSRange(location: 0, length: storage.length))
+            text.typingAttributes = attributes
+            text.foldMarkers = []
+            text.foldedOffsets = []
+            let changes = parent.state.document.changes
+            if parent.collapsed && !changes.isEmpty {
+                var hiddenLines = IndexSet(integersIn: offsets[pane].indices)
+                for change in changes {
+                    let r = range(change, pane)
+                    let start = max(0, Self.line(r.start, offsets[pane]) - 3)
+                    let end = min(offsets[pane].count - 1, Self.line(r.end, offsets[pane]) + 3)
+                    hiddenLines.remove(integersIn: start..<(end + 1))
                 }
-            }
-            if parent.collapsed, !document.changes.isEmpty {
-                let hidden = NSMutableParagraphStyle(); hidden.minimumLineHeight = 0.01; hidden.maximumLineHeight = 0.01
-                var first: Int?
-                for line in offsets[pane].indices {
-                    if !visibleLines.contains(line) {
-                        if first == nil { first = line }
-                        let start = offsets[pane][line], end = line + 1 < offsets[pane].count ? offsets[pane][line + 1] : storage.length
-                        if end > start { storage.addAttributes([.font: NSFont.systemFont(ofSize: 0.01), .paragraphStyle: hidden, .foregroundColor: NSColor.clear], range: NSRange(location: start, length: end - start)) }
-                    } else if let initial = first {
-                        text.foldMarkers.append((offsets[pane][initial], line - initial)); first = nil
+                let hidden = NSMutableParagraphStyle()
+                hidden.minimumLineHeight = 0.01
+                hidden.maximumLineHeight = 0.01
+                for lines in hiddenLines.rangeView {
+                    let start = offsets[pane][lines.lowerBound]
+                    let end = lines.upperBound < offsets[pane].count ? offsets[pane][lines.upperBound] : storage.length
+                    let markerEnd = lines.lowerBound + 1 < offsets[pane].count ? offsets[pane][lines.lowerBound + 1] : end
+                    text.foldMarkers.append((start, lines.count))
+                    text.foldedOffsets.insert(integersIn: start..<(end + (lines.upperBound == offsets[pane].count ? 1 : 0)))
+                    storage.addAttribute(.foregroundColor, value: NSColor.clear, range: NSRange(location: start, length: end - start))
+                    if markerEnd < end {
+                        storage.addAttributes([.font: NSFont.systemFont(ofSize: 0.01), .paragraphStyle: hidden],
+                                              range: NSRange(location: markerEnd, length: end - markerEnd))
                     }
-                }
-                if let first { text.foldMarkers.append((offsets[pane][first], offsets[pane].count - first)) }
-                // Reserve one normal-height row for each folded fragment's marker.
-                for (offset, _) in text.foldMarkers where offset < storage.length {
-                    let end = NSMaxRange((text.string as NSString).lineRange(for: NSRange(location: offset, length: 0)))
-                    storage.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: offset, length: end - offset))
                 }
             }
             storage.endEditing()
-            text.needsDisplay = true
+            text.rowHeight = ceil(parent.fontSize * 1.5)
+            text.invalidateDocumentSize()
+            text.syntaxHighlight.invalidate()
+            text.differenceHighlight.invalidate()
+        }
+        private func pending(_ change: GitMergeChange, pane: Int) -> Bool {
+            pane == 1 ? !change.isResolved : (pane == 0 ? change.oursState : change.theirsState) == .pending
+        }
+        private func scheduleSyntax(for pane: Int, source: String, enabled: Bool) {
+            syntaxTasks[pane]?.cancel()
+            syntaxTasks[pane] = nil
+            syntaxRevisions[pane] += 1
+            let revision = syntaxRevisions[pane]
+            let text = texts[pane]
+            text.syntax = GitMergeSyntax.Plan()
+            text.syntaxHighlight.invalidate()
+            guard enabled, parent.fileExtension == "java" || parent.fileExtension == "xml" else { return }
+            let fileExtension = parent.fileExtension
+            let delay: Duration? = pane == 1 && lastDocument != nil ? .milliseconds(180) : nil
+            syntaxTasks[pane] = Task { [weak self] in
+                let work = Task.detached(priority: .utility) {
+                    if let delay {
+                        do { try await Task.sleep(for: delay) } catch { return GitMergeSyntax.Plan() }
+                    }
+                    return GitMergeSyntax.Plan(source, fileExtension: fileExtension)
+                }
+                let plan = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
+                guard !Task.isCancelled, let self, syntaxRevisions[pane] == revision,
+                      !text.hasMarkedText(), GitMergeResultEdit.sameText(text.string, source) else { return }
+                text.syntax = plan
+                text.syntaxHighlight.invalidate()
+                refreshHighlights(pane)
+                invalidatePaneDisplay(pane)
+            }
+        }
+        private func invalidatePaneDisplay(_ pane: Int) {
+            let text = texts[pane]
+            guard let layout = text.layoutManager, let storage = text.textStorage, storage.length > 0 else { return }
+            // TextKit tracks display invalidations without laying out unvisited text.
+            let lines = viewportLines(pane, padding: 2)
+            let start = min(storage.length, offsets[pane][lines.lowerBound])
+            let end = lines.upperBound + 1 < offsets[pane].count ? offsets[pane][lines.upperBound + 1] : storage.length
+            if end > start {
+                layout.invalidateDisplay(forCharacterRange: NSRange(location: start, length: min(storage.length, end) - start))
+            }
+        }
+        func changesInViewport(_ pane: Int) -> [GitMergeChange] { visibleChanges[pane] }
+        func operations(_ change: GitMergeChange, pane: Int) -> [String] {
+            if let cached = options[pane][change.id] { return cached }
+            let document = parent.state.document
+            var result: [String] = []
+            if pane == 1 {
+                if document.simpleResolution(for: change) != nil { result = ["Resolve"] }
+            } else if pending(change, pane: pane), document.isChange(change, side: pane == 0 ? .ours : .theirs) {
+                result = ["Ignore", "Accept"]
+            }
+            options[pane][change.id] = result
+            return result
+        }
+        private func refreshHighlights(_ pane: Int) {
+            let previous = updating
+            updating = true
+            defer { updating = previous }
+            let text = texts[pane]
+            guard !text.hasMarkedText(), let layout = text.layoutManager else { return }
+            let lines = viewportLines(pane, padding: 3)
+            let full = text.textStorage?.length ?? 0
+            let start = offsets[pane][lines.lowerBound]
+            let end = lines.upperBound + 1 < offsets[pane].count ? offsets[pane][lines.upperBound + 1] : full
+            guard start <= end, end <= full else { return }
+            let visible = NSRange(location: start, length: end - start)
+            text.syntaxHighlight.update(covering: visible, length: full, layout: layout) {
+                var displayed = IndexSet(integersIn: start..<end)
+                displayed.subtract(text.foldedOffsets)
+                for range in displayed.rangeView {
+                    let content = NSRange(location: range.lowerBound, length: range.count)
+                    for span in text.syntax.inRange(content) {
+                        let r = NSIntersectionRange(span.range, content)
+                        if r.length > 0 { layout.addTemporaryAttribute(.foregroundColor, value: span.color.appKitColor, forCharacterRange: r) }
+                    }
+                }
+            }
+            text.differenceHighlight.update(covering: visible, length: full, layout: layout) {
+                guard settings.highlight == .words || settings.highlight == .characters else { return }
+                let document = parent.state.document
+                for change in visibleChanges[pane] where pending(change, pane: pane) {
+                    let r = range(change, pane)
+                    guard r.length > 0, NSIntersectionRange(r.nsRange, visible).length > 0 else { continue }
+                    let current = GitThreeWayMergeDocument.slice(pane == 0 ? document.ours : pane == 1 ? document.result : document.theirs, r)
+                    let comparison = pane == 1
+                        ? document.content(change.theirsState == .pending ? .theirs : .ours, change: change)
+                        : GitThreeWayMergeDocument.slice(document.base, change.baseRange)
+                    let color = color(change).withAlphaComponent(0.8)
+                    for inner in GitMergeSyntax.changedRanges(current, comparedTo: comparison, words: settings.highlight == .words) {
+                        let highlighted = NSIntersectionRange(visible, NSRange(location: r.start + inner.location, length: inner.length))
+                        if highlighted.length > 0 { layout.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: highlighted) }
+                    }
+                }
+            }
         }
         func range(_ change: GitMergeChange, _ pane: Int) -> GitMergeTextRange {
             pane == 0 ? change.oursRange : pane == 1 ? change.resultRange : change.theirsRange
@@ -270,12 +464,39 @@ struct GitMergeTextPanes: NSViewRepresentable {
         }
         func documentY(_ offset: Int, _ pane: Int) -> CGFloat {
             let text = texts[pane]
-            guard let layout = text.layoutManager, let container = text.textContainer else { return 0 }
-            layout.ensureLayout(for: container)
-            let clamped = min(offset, (text.string as NSString).length)
-            let glyph = layout.glyphRange(forCharacterRange: NSRange(location: clamped, length: 0), actualCharacterRange: nil).location
-            let y = glyph < layout.numberOfGlyphs ? layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY : layout.usedRect(for: container).maxY
-            return y + text.textContainerInset.height
+            // Unvisited lines have an estimate. Visible decorations use TextKit's actual positions.
+            if text.usesFixedRows, !text.hasLaidOut(offset) {
+                return CGFloat(Self.line(offset, offsets[pane])) * text.rowHeight + text.textContainerInset.height
+            }
+            return text.laidOutY(offset)
+        }
+        func viewportLines(_ pane: Int, padding: Int = 0) -> ClosedRange<Int> {
+            let text = texts[pane]
+            let bounds = scrolls[pane].contentView.bounds
+            guard let layout = text.layoutManager, let container = text.textContainer else { return 0...0 }
+            let contentRect = NSRect(x: 0, y: max(0, bounds.minY - text.textContainerInset.height),
+                                     width: text.bounds.width, height: bounds.height)
+            let final = offsets[pane].count - 1
+            let first: Int
+            let last: Int
+            if text.usesFixedRows {
+                // Drawing can ask TextKit for exact geometry after it lays out the viewport.
+                let glyphs = layout.glyphRange(forBoundingRectWithoutAdditionalLayout: contentRect, in: container)
+                if glyphs.length > 0 {
+                    let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+                    first = Self.line(chars.location, offsets[pane])
+                    last = Self.line(NSMaxRange(chars), offsets[pane])
+                } else {
+                    first = max(0, Int(contentRect.minY / text.rowHeight))
+                    last = max(first, Int(contentRect.maxY / text.rowHeight))
+                }
+            } else {
+                let glyphs = layout.glyphRange(forBoundingRect: contentRect, in: container)
+                let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+                first = Self.line(chars.location, offsets[pane])
+                last = Self.line(NSMaxRange(chars), offsets[pane])
+            }
+            return min(final, max(0, first - padding))...min(final, last + padding)
         }
         func rect(_ change: GitMergeChange, _ pane: Int) -> NSRect {
             let r = range(change, pane), scroll = scrolls[pane]
@@ -300,7 +521,23 @@ struct GitMergeTextPanes: NSViewRepresentable {
         }
 
         func redrawDecorations() {
-            for gutter in gutters { gutter.updateActions(); gutter.needsDisplay = true }
+            let previous = updating
+            updating = true
+            defer { updating = previous }
+            guard offsets.count == texts.count else { return }
+            for pane in texts.indices {
+                let lines = viewportLines(pane, padding: 4)
+                visibleChanges[pane] = parent.state.document.changes.filter {
+                    let r = range($0, pane)
+                    return Self.line(r.start, offsets[pane]) <= lines.upperBound && Self.line(r.end, offsets[pane]) >= lines.lowerBound
+                }
+                refreshHighlights(pane)
+                gutters[pane].updateActions()
+                gutters[pane].needsDisplay = true
+                if settings.softWrap || texts[pane].usesFixedRows {
+                    texts[pane].fitDocument(wrap: settings.softWrap, deferWrapping: resizeAnchors != nil)
+                }
+            }
             for divider in dividers { divider.needsDisplay = true }
         }
         func perform(_ changeID: Int, pane: Int, action: String, flags: NSEvent.ModifierFlags = []) {
@@ -322,17 +559,26 @@ struct GitMergeTextPanes: NSViewRepresentable {
             update()
         }
         func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
-            if parent.collapsed, textView === texts[1] { parent.onExpand() }
-            return enabled && textView === texts[1]
+            guard enabled, textView === texts[1] else { return false }
+            if parent.collapsed { parent.onExpand() }
+            pendingEdit = replacementString.map { (affectedCharRange, $0) }
+            return true
         }
         func textDidChange(_ notification: Notification) {
             guard !updating, notification.object as? NSTextView === texts[1] else { return }
+            let proposal = pendingEdit
+            pendingEdit = nil
             if texts[1].hasMarkedText() {
                 gutters[1].configureBlame([:])
                 return
             }
-            parent.state.change { $0.editResult(texts[1].string) }
-            update()
+            let source = texts[1].string
+            let previous = parent.state.document.result
+            let edit = proposal.flatMap { GitMergeResultEdit(from: previous, to: source, range: $0.range, replacement: $0.replacement) }
+                ?? GitMergeResultEdit(from: previous, to: source)
+            guard let edit else { return }
+            parent.state.editResult(source, using: edit)
+            update(resultEdit: edit)
         }
         func textViewDidChangeSelection(_ notification: Notification) {
             guard !updating, let text = notification.object as? NSTextView, let pane = texts.firstIndex(where: { $0 === text }) else { return }
@@ -348,19 +594,16 @@ struct GitMergeTextPanes: NSViewRepresentable {
                   let source = scrolls.firstIndex(where: { $0.contentView === clip }) else { return }
             scrolling = true
             defer { scrolling = false; redrawDecorations() }
-            guard parent.syncScroll, let layout = texts[source].layoutManager, let container = texts[source].textContainer,
-                  layout.numberOfGlyphs > 0 else { return }
-            let point = NSPoint(x: 0, y: max(0, clip.bounds.minY - texts[source].textContainerInset.height))
-            let glyph = min(layout.glyphIndex(for: point, in: container), layout.numberOfGlyphs - 1)
-            let character = layout.characterIndexForGlyph(at: glyph)
-            let line = Self.line(character, offsets[source])
+            guard parent.syncScroll else { return }
+            let line = viewportLines(source).lowerBound
             let residual = clip.bounds.minY - documentY(offsets[source][line], source)
             for target in 0..<3 where target != source {
                 let targetLine = mappedLine(line, from: source, to: target)
                 let y = documentY(offsets[target][targetLine], target) + residual
-                let scroll = scrolls[target], text = texts[target]
-                scroll.contentView.scroll(to: NSPoint(x: min(max(0, clip.bounds.minX), max(0, text.frame.width - scroll.contentView.bounds.width)),
-                                                      y: min(max(0, y), max(0, text.frame.height - scroll.contentView.bounds.height))))
+                let scroll = scrolls[target]
+                let size = scroll.documentView?.bounds.size ?? .zero
+                scroll.contentView.scroll(to: NSPoint(x: min(max(0, clip.bounds.minX), max(0, size.width - scroll.contentView.bounds.width)),
+                                                      y: min(max(0, y), max(0, size.height - scroll.contentView.bounds.height))))
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
         }
@@ -378,7 +621,6 @@ struct GitMergeTextPanes: NSViewRepresentable {
             }
             return offsets[to].count - 1
         }
-        static func lineOffsets(_ text: String) -> [Int] { [0] + text.utf16.enumerated().compactMap { $0.element == 10 ? $0.offset + 1 : nil } }
         static func line(_ offset: Int, _ values: [Int]) -> Int {
             var low = 0, high = values.count
             while low < high { let mid = (low + high) / 2; if values[mid] <= offset { low = mid + 1 } else { high = mid } }
@@ -432,6 +674,14 @@ struct GitMergeTextPanes: NSViewRepresentable {
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { nil }
     override func layout() { super.layout(); relayout?() }
+    override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        coordinator?.beginLiveResize()
+    }
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        coordinator?.finishLiveResize()
+    }
 }
 
 @MainActor final class MergeChangeGutter: NSView {
@@ -467,18 +717,10 @@ struct GitMergeTextPanes: NSViewRepresentable {
     func updateActions() {
         guard let c = coordinator, c.texts.count == 3 else { return }
         var required = Set<String>()
-        for change in c.parent.state.document.changes {
+        for change in c.changesInViewport(pane) {
             let r = c.rect(change, pane)
             guard r.maxY >= 0, r.minY < bounds.height else { continue }
-            var operations: [String] = []
-            if pane == 1 {
-                if c.parent.state.document.simpleResolution(for: change) != nil { operations = ["Resolve"] }
-            } else {
-                let side: GitConflictSide = pane == 0 ? .ours : .theirs
-                let pending = (pane == 0 ? change.oursState : change.theirsState) == .pending
-                if pending && c.parent.state.document.isChange(change, side: side) { operations = ["Ignore", "Accept"] }
-            }
-            for operation in operations {
+            for operation in c.operations(change, pane: pane) {
                 let key = "\(change.id).\(operation)"
                 required.insert(key)
                 let button = buttons[key] ?? MergeGutterButton()
@@ -499,7 +741,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.textBackgroundColor.setFill(); bounds.fill()
         guard let c = coordinator, !c.offsets.isEmpty else { return }
-        for change in c.parent.state.document.changes {
+        for change in c.changesInViewport(pane) {
             let r = c.rect(change, pane)
             let resolved = pane == 1 ? change.isResolved : (pane == 0 ? change.oursState : change.theirsState) != .pending
             if !resolved { c.color(change).withAlphaComponent(0.58).setFill(); r.intersection(bounds).fill() }
@@ -512,19 +754,10 @@ struct GitMergeTextPanes: NSViewRepresentable {
         }
         guard c.settings.showLineNumbers || blameWidth > 0 else { return }
         let text = c.texts[pane], scroll = c.scrolls[pane]
-        guard let layout = text.layoutManager, let container = text.textContainer else { return }
-        let glyphs = layout.glyphRange(forBoundingRect: NSRect(x: 0, y: max(0, scroll.contentView.bounds.minY - text.textContainerInset.height), width: text.bounds.width, height: bounds.height + 20), in: container)
-        let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        let first = GitMergeTextPanes.Coordinator.line(chars.location, c.offsets[pane])
-        let last = GitMergeTextPanes.Coordinator.line(NSMaxRange(chars), c.offsets[pane])
-        for line in first...last {
-            if text.foldMarkers.contains(where: { offset, count in
-                let first = GitMergeTextPanes.Coordinator.line(offset, c.offsets[pane])
-                return line >= first && line < first + count
-            }) { continue }
-            let y = c.documentY(c.offsets[pane][line], pane) - scroll.contentView.bounds.minY
-            let glyph = layout.glyphRange(forCharacterRange: NSRange(location: c.offsets[pane][line], length: 0), actualCharacterRange: nil).location
-            if glyph < layout.numberOfGlyphs, layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).height < 2 { continue }
+        for line in c.viewportLines(pane) {
+            let offset = c.offsets[pane][line]
+            guard !text.isFolded(offset) else { continue }
+            let y = c.documentY(offset, pane) - scroll.contentView.bounds.minY
             if blameWidth > 0, let annotation = blameLines[line + 1] {
                 drawBlame(annotation, at: y, rowHeight: ceil(c.parent.fontSize * 1.5))
             }
@@ -582,8 +815,11 @@ struct GitMergeTextPanes: NSViewRepresentable {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.textBackgroundColor.setFill(); bounds.fill()
         guard let c = coordinator else { return }
-        for change in c.parent.state.document.changes {
-            let sourcePane = side == 0 ? 0 : 1, targetPane = side == 0 ? 1 : 2
+        let sourcePane = side == 0 ? 0 : 1, targetPane = side == 0 ? 1 : 2
+        let sourceChanges = c.changesInViewport(sourcePane)
+        let sourceIDs = Set(sourceChanges.map(\.id))
+        let candidates = sourceChanges + c.changesInViewport(targetPane).filter { !sourceIDs.contains($0.id) }
+        for change in candidates {
             let source = c.rect(change, sourcePane), target = c.rect(change, targetPane)
             guard min(source.minY, target.minY) < bounds.height, max(source.maxY, target.maxY) > 0 else { continue }
             let resolved = side == 0 ? change.oursState != .pending : change.theirsState != .pending
@@ -623,15 +859,56 @@ struct GitMergeTextPanes: NSViewRepresentable {
     @objc private func invoke() { handler() }
 }
 
+@MainActor
+final class MergePaneDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+@MainActor
+struct MergeTemporaryHighlight {
+    let key: NSAttributedString.Key
+    private var applied: NSRange?
+    private var dirty = true
+
+    init(key: NSAttributedString.Key) { self.key = key }
+
+    mutating func invalidate() { dirty = true }
+
+    mutating func update(covering range: NSRange, length: Int, layout: NSLayoutManager, apply: () -> Void) {
+        guard dirty || range != applied else { return }
+        if dirty {
+            if length > 0 { layout.removeTemporaryAttribute(key, forCharacterRange: NSRange(location: 0, length: length)) }
+        } else if let applied, applied.length > 0 {
+            layout.removeTemporaryAttribute(key, forCharacterRange: applied)
+        }
+        apply()
+        applied = range
+        dirty = false
+    }
+}
+
 @MainActor final class MergeCodeTextView: NSTextView {
     var mergeUndoManager: UndoManager?
     var compositionEnded: (() -> Void)?
     var contextMenu: ((NSEvent) -> NSMenu?)?
     var navigate: (Int) -> Void = { _ in }
-    var bands: [(GitMergeTextRange, NSColor)] = []
+    weak var mergeCoordinator: GitMergeTextPanes.Coordinator?
+    var mergePane = 0
+    var bandColors: [Int: NSColor] = [:]
     var foldMarkers: [(Int, Int)] = []
+    var foldedOffsets = IndexSet()
     var expandFold: () -> Void = {}
     var showIndentGuides = false
+    var rowHeight: CGFloat = 20
+    var syntax = GitMergeSyntax.Plan()
+    var syntaxHighlight = MergeTemporaryHighlight(key: .foregroundColor)
+    var differenceHighlight = MergeTemporaryHighlight(key: .backgroundColor)
+    private var lineCount = 1
+    private var longestLine = 0
+    private var measuredSize: NSSize?
+    private var wrapWidth: CGFloat?
+    private var wrapping: Bool { wrapWidth != nil }
+    var usesFixedRows: Bool { !wrapping && foldMarkers.isEmpty }
     override var undoManager: UndoManager? { mergeUndoManager }
     override func menu(for event: NSEvent) -> NSMenu? { contextMenu?(event) ?? super.menu(for: event) }
     override func unmarkText() {
@@ -642,30 +919,137 @@ struct GitMergeTextPanes: NSViewRepresentable {
         let composing = hasMarkedText(); super.insertText(insertString, replacementRange: replacementRange)
         if composing { DispatchQueue.main.async { [weak self] in self?.compositionEnded?() } }
     }
-    func fitDocument(wrap: Bool) {
+    func invalidateDocumentSize() { measuredSize = nil }
+
+    func replaceText(with source: String, attributes: [NSAttributedString.Key: Any], isInitial: Bool) -> GitMergeResultEdit? {
+        guard let storage = textStorage else { return nil }
+        if isInitial {
+            storage.setAttributedString(NSAttributedString(string: source, attributes: attributes))
+            return nil
+        }
+        guard let edit = GitMergeResultEdit(from: string, to: source) else { return nil }
+        let selection = selectedRange()
+        let replacement = (source as NSString).substring(with: edit.replacement)
+        storage.replaceCharacters(in: edit.original, with: NSAttributedString(string: replacement, attributes: attributes))
+        let start = min(selection.location, storage.length)
+        setSelectedRange(NSRange(location: start, length: min(selection.length, storage.length - start)))
+        return edit
+    }
+
+    func updateLineMetrics(_ offsets: [Int], length: Int) {
+        lineCount = offsets.count
+        var previous = 0
+        longestLine = 0
+        for offset in offsets {
+            longestLine = max(longestLine, offset - previous)
+            previous = offset
+        }
+        longestLine = max(longestLine, length - previous)
+        invalidateDocumentSize()
+    }
+
+    func isFolded(_ offset: Int) -> Bool { foldedOffsets.contains(offset) }
+
+    func hasLaidOut(_ offset: Int) -> Bool {
+        guard let layout = layoutManager else { return false }
+        return offset < layout.firstUnlaidCharacterIndex() || offset == textStorage?.length && layout.extraLineFragmentRect.height > 0
+    }
+
+    func fitDocument(wrap: Bool, deferWrapping: Bool) {
         guard let layout = layoutManager, let container = textContainer else { return }
         let viewport = enclosingScrollView?.contentView.bounds.size ?? .zero
-        let width = max(1, viewport.width - textContainerInset.width * 2)
-        container.containerSize = NSSize(width: wrap ? width : CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        isHorizontallyResizable = !wrap
-        layout.ensureLayout(for: container)
+        let desiredWidth = wrap ? max(1, viewport.width - textContainerInset.width * 2) : nil
+        if !deferWrapping {
+            // Wrapped lines have no fixed position after a width change. Let
+            // TextKit lay out the requested region without filling its prefix.
+            let sparseLayout = wrap && foldMarkers.isEmpty
+            if layout.allowsNonContiguousLayout != sparseLayout {
+                layout.allowsNonContiguousLayout = sparseLayout
+            }
+        }
+        if !deferWrapping, desiredWidth != wrapWidth {
+            wrapWidth = desiredWidth
+            container.containerSize = NSSize(width: wrapWidth ?? CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            invalidateDocumentSize()
+        }
+        let inset = textContainerInset
         let used = layout.usedRect(for: container)
-        let size = NSSize(width: wrap ? viewport.width : max(viewport.width, ceil(used.maxX) + textContainerInset.width * 2 + 4),
-                          height: max(viewport.height, ceil(used.maxY) + textContainerInset.height * 2 + 2))
-        if frame.origin != .zero || frame.size != size { frame = NSRect(origin: .zero, size: size) }
+        let laidHeight = ceil(max(used.maxY, layout.extraLineFragmentRect.maxY))
+        let natural: NSSize
+        if wrapping {
+            let length = max(1, textStorage?.length ?? 0)
+            let progress = min(1, CGFloat(layout.firstUnlaidCharacterIndex()) / CGFloat(length))
+            let rowEstimate = CGFloat(lineCount - max(0, offsetsHiddenLineCount)) * rowHeight
+            // Keep the scroll extent usable while TextKit lays out the visible prefix.
+            let height = progress >= 1 ? laidHeight : laidHeight + (1 - progress) * max(rowEstimate, viewport.height)
+            natural = NSSize(width: viewport.width, height: height + inset.height * 2 + 2)
+        } else if usesFixedRows {
+            let base: NSSize
+            if let measuredSize {
+                base = measuredSize
+            } else {
+                let advance = (" " as NSString).size(withAttributes: [.font: font ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]).width
+                base = NSSize(width: CGFloat(longestLine) * advance, height: CGFloat(lineCount) * rowHeight)
+                measuredSize = base
+            }
+            let length = textStorage?.length ?? 0
+            let complete = layout.firstUnlaidCharacterIndex() >= length
+            let width = complete ? used.maxX : max(base.width, used.maxX)
+            natural = NSSize(width: width + inset.width * 2 + 4,
+                             height: max(base.height, laidHeight) + inset.height * 2 + 2)
+        } else {
+            if measuredSize == nil {
+                layout.ensureLayout(for: container)
+                let area = layout.usedRect(for: container)
+                measuredSize = NSSize(width: ceil(area.maxX) + inset.width * 2 + 4,
+                                      height: ceil(max(area.maxY, layout.extraLineFragmentRect.maxY)) + inset.height * 2 + 2)
+            }
+            natural = measuredSize ?? .zero
+        }
+        let size = NSSize(width: wrapping ? viewport.width : max(viewport.width, natural.width),
+                          height: max(viewport.height, natural.height))
+        if let documentView = enclosingScrollView?.documentView, documentView.frame.size != size {
+            documentView.setFrameSize(size)
+        }
+        // A TextKit frame change may relayout its whole storage, even when the
+        // scroll extent changes by just one row. Keep capacity in the text view.
+        func capacity(_ required: CGFloat, current: CGFloat, step: CGFloat) -> CGFloat {
+            if current >= required, current - required <= step * 2 { return current }
+            return ceil((required + step / 4) / step) * step
+        }
+        let padded = NSSize(width: capacity(size.width, current: frame.width, step: 512),
+                            height: capacity(size.height, current: frame.height, step: 4_096))
+        if frame.size != padded { setFrameSize(padded) }
+    }
+
+    private var offsetsHiddenLineCount: Int { foldMarkers.reduce(0) { $0 + max(0, $1.1 - 1) } }
+
+    func laidOutY(_ offset: Int) -> CGFloat {
+        guard let layout = layoutManager, let storage = textStorage else { return 0 }
+        let clamped = min(offset, storage.length)
+        guard storage.length > 0 else { return textContainerInset.height }
+        let position = min(clamped, storage.length - 1)
+        let glyph = layout.glyphIndexForCharacter(at: position)
+        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        if clamped == storage.length {
+            let extra = layout.extraLineFragmentRect
+            return (extra.height > 0 ? extra.minY : line.maxY) + textContainerInset.height
+        }
+        return line.minY + textContainerInset.height
     }
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         guard let layout = layoutManager, let container = textContainer else { return }
-        for (range, color) in bands where range.start <= (string as NSString).length {
-            let glyph = layout.glyphRange(forCharacterRange: range.nsRange, actualCharacterRange: nil)
-            let area: NSRect
-            if range.length == 0 {
-                area = glyph.location < layout.numberOfGlyphs ? layout.lineFragmentRect(forGlyphAt: glyph.location, effectiveRange: nil) : layout.usedRect(for: container)
-            } else { area = layout.boundingRect(forGlyphRange: glyph, in: container) }
-            let y = area.minY + textContainerInset.height
-            let height = range.length == 0 ? 1 : max(area.height, font?.pointSize ?? 13)
-            color.setFill(); NSRect(x: 0, y: y, width: bounds.width, height: height).intersection(rect).fill()
+        if let mergeCoordinator {
+            for change in mergeCoordinator.changesInViewport(mergePane) {
+                let range = mergeCoordinator.range(change, mergePane)
+                guard let color = bandColors[change.id] else { continue }
+                let y = mergeCoordinator.documentY(range.start, mergePane)
+                let end = mergeCoordinator.documentY(range.end, mergePane)
+                let height = range.length == 0 ? 1 : max(end - y, rowHeight)
+                color.setFill()
+                NSRect(x: 0, y: y, width: bounds.width, height: height).intersection(rect).fill()
+            }
         }
         if showIndentGuides, let font {
             NSColor.separatorColor.withAlphaComponent(0.5).setStroke()

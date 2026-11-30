@@ -48,24 +48,64 @@ enum GitMergeAppearance {
     }
 }
 
-@MainActor
 enum GitMergeSyntax {
-    static func apply(_ text: String, fileExtension: String, font: NSFont, to storage: NSTextStorage) {
-        if fileExtension == "java" {
-            for span in JavaSyntaxHighlighter.highlights(in: text) {
-                let color: NSColor
-                switch span.style {
-                case .keyword, .number: color = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .systemOrange : NSColor(red: 0, green: 0, blue: 0.5, alpha: 1) }
-                case .string: color = NSColor(red: 0, green: 0.45, blue: 0.12, alpha: 1)
-                case .comment: color = .secondaryLabelColor
-                case .annotation: color = .systemBrown
-                case .fieldDeclaration, .fieldReference, .constant: color = .systemPurple
-                case .methodDeclaration, .methodCall: color = .textColor
+    enum Color: Sendable {
+        case java(JavaSyntaxHighlightStyle)
+        case xml(XMLSyntaxHighlightStyle)
+
+        @MainActor var appKitColor: NSColor {
+            switch self {
+            case .java(let style):
+                switch style {
+                case .keyword, .number: return GitMergeSyntax.keyword
+                case .string: return NSColor(red: 0, green: 0.45, blue: 0.12, alpha: 1)
+                case .comment: return .secondaryLabelColor
+                case .annotation: return .systemBrown
+                case .fieldDeclaration, .fieldReference, .constant: return .systemPurple
+                case .methodDeclaration, .methodCall: return .textColor
                 }
-                storage.addAttribute(.foregroundColor, value: color, range: span.range)
+            case .xml(let style): return XMLSyntaxColorPalette.color(for: style)
             }
-        } else if fileExtension == "xml" {
-            for span in XMLSyntaxHighlighter.highlights(in: text) { storage.addAttribute(.foregroundColor, value: XMLSyntaxColorPalette.color(for: span.style), range: span.range) }
+        }
+    }
+
+    private static let keyword = NSColor(name: nil) {
+        $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .systemOrange : NSColor(red: 0, green: 0, blue: 0.5, alpha: 1)
+    }
+
+    struct Span: Sendable {
+        let range: NSRange
+        let color: Color
+    }
+
+    struct Plan: Sendable {
+        private let spans: [Span]
+        private let ends: [Int]
+
+        init(_ text: String = "", fileExtension: String = "") {
+            let matches: [Span]
+            switch fileExtension {
+            case "java": matches = JavaSyntaxHighlighter.highlights(in: text).map { Span(range: $0.range, color: .java($0.style)) }
+            case "xml": matches = XMLSyntaxHighlighter.highlights(in: text).map { Span(range: $0.range, color: .xml($0.style)) }
+            default: matches = []
+            }
+            spans = matches.sorted { $0.range.location < $1.range.location }
+            var end = 0
+            ends = spans.map {
+                end = max(end, NSMaxRange($0.range))
+                return end
+            }
+        }
+
+        func inRange(_ range: NSRange) -> ArraySlice<Span> {
+            var low = 0, high = ends.count
+            while low < high {
+                let mid = (low + high) / 2
+                if ends[mid] <= range.location { low = mid + 1 } else { high = mid }
+            }
+            var end = low
+            while end < spans.count, spans[end].range.location < NSMaxRange(range) { end += 1 }
+            return spans[low..<end]
         }
     }
     static func changedRanges(_ text: String, comparedTo other: String, words: Bool) -> [NSRange] {
