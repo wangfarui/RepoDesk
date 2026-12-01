@@ -163,10 +163,10 @@ struct FilesView: View {
         } message: {
             Text(renameFileItemErrorMessage ?? "文件操作失败。")
         }
-        .sheet(item: $deleteFileItemRequest) { _ in
+        .sheet(item: $deleteFileItemRequest) { request in
             DeleteConfirmationSheet(
-                message: deleteFileItemMessage,
-                delete: deleteFileItem,
+                message: request.message,
+                delete: { deleteFileItem(request) },
                 cancel: { deleteFileItemRequest = nil }
             )
         }
@@ -897,8 +897,8 @@ struct FilesView: View {
         deleteFileItemRequest = DeleteFileItemRequest(items: items)
     }
 
-    private func deleteFileItem() {
-        guard let request = deleteFileItemRequest,
+    private func deleteFileItem(_ request: DeleteFileItemRequest) {
+        guard deleteFileItemRequest?.id == request.id,
               let rootURL = appState.visibleWorkspaceRootURL?.standardizedFileURL else { return }
         deleteFileItemRequest = nil
         isDeletingFileItem = true
@@ -1128,18 +1128,6 @@ struct FilesView: View {
         )
     }
 
-    private var deleteFileItemMessage: String {
-        guard let request = deleteFileItemRequest else { return "" }
-        if request.items.count > 1 {
-            return "确定删除这 \(request.items.count) 个项目吗？"
-        }
-        guard let item = request.items.first else { return "" }
-        if item.isDirectory {
-            return "确定要删除目录“\(item.url.lastPathComponent)”及其全部内容吗？"
-        }
-        return "确定要删除文件“\(item.url.lastPathComponent)”吗？"
-    }
-
     private func normalizedDeletionItems(_ items: [FileTreeItemSelection]) -> [FileTreeItemSelection] {
         let sorted = items.sorted { $0.url.path.count < $1.url.path.count }
         return sorted.filter { item in
@@ -1307,6 +1295,7 @@ private struct DeleteConfirmationSheet: View {
     let delete: () -> Void
     let cancel: () -> Void
     @FocusState private var isFocused: Bool
+    @State private var selectedRole: ButtonRole = .destructive
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1317,13 +1306,9 @@ private struct DeleteConfirmationSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack {
                 Spacer()
-                Button("取消", role: .cancel, action: cancel)
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                Button("删除", role: .destructive, action: delete)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.red)
-                    .focusable(false)
+                confirmationButton("取消", role: .cancel, action: cancel)
+                confirmationButton("删除", role: .destructive, action: delete)
+                    .tint(.red)
             }
         }
         .padding(20)
@@ -1334,12 +1319,45 @@ private struct DeleteConfirmationSheet: View {
         .onAppear {
             isFocused = true
         }
-        .onKeyPress(.return, phases: .down) { keyPress in
-            guard keyPress.modifiers.isEmpty else { return .ignored }
-            delete()
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .return], phases: .down) { keyPress in
+            guard keyPress.modifiers.isDisjoint(with: [.command, .control, .option, .shift]) else {
+                return .ignored
+            }
+            switch keyPress.key {
+            case .leftArrow:
+                selectedRole = .cancel
+            case .rightArrow:
+                selectedRole = .destructive
+            case .return:
+                if selectedRole == .cancel {
+                    cancel()
+                } else {
+                    delete()
+                }
+            default:
+                return .ignored
+            }
             return .handled
         }
         .onExitCommand(perform: cancel)
+    }
+
+    private func confirmationButton(
+        _ title: LocalizedStringKey,
+        role: ButtonRole,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isSelected = selectedRole == role
+        return Button(title, role: role, action: action)
+            .buttonStyle(.bordered)
+            .focusable(false)
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(isSelected ? Color.accentColor : .clear, lineWidth: 2)
+                    .padding(-2)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -1358,6 +1376,17 @@ private struct RenameFileItemRequest: Identifiable {
 private struct DeleteFileItemRequest: Identifiable {
     let id = UUID()
     let items: [FileTreeItemSelection]
+
+    var message: String {
+        if items.count > 1 {
+            return "确定删除这 \(items.count) 个项目吗？"
+        }
+        guard let item = items.first else { return "" }
+        if item.isDirectory {
+            return "确定要删除目录“\(item.url.lastPathComponent)”及其全部内容吗？"
+        }
+        return "确定要删除文件“\(item.url.lastPathComponent)”吗？"
+    }
 }
 
 private struct FileTreeItemSelection: Hashable {
