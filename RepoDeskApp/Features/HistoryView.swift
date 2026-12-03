@@ -759,9 +759,9 @@ struct HistoryView: View {
                         diff: diff,
                         ignoresWhitespace: appState.ignoresWhitespaceInDiff,
                         toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
-                        jumpToSource: { line in
+                        jumpToSource: { position in
                             appState.jumpToSource(
-                                repositoryID: repository.id, path: file.path, line: line, highlightsLine: true
+                                repositoryID: repository.id, path: file.path, line: position.sourceLine, highlightsLine: true
                             )
                         },
                         lockedPresentation: .sideBySide,

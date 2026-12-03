@@ -17,6 +17,20 @@ private struct PendingDiffComparison: Equatable {
     let selection: GitChangeSelection
 }
 
+struct ChangesDiffReturnPosition {
+    struct Context: Equatable {
+        let workspacePath: String?
+        let repositoryID: RegisteredRepository.ID
+        let selection: GitChangeSelection
+        let diff: GitFileDiff
+        let presentation: GitDiffPresentation
+        let fontSize: CGFloat
+    }
+
+    let context: Context
+    let readingPosition: GitDiffReadingPosition
+}
+
 @MainActor
 struct ChangesView: View {
     @Bindable var appState: AppState
@@ -810,26 +824,7 @@ struct ChangesView: View {
             Divider()
             Group {
                 if let diff {
-                    GitDiffView(
-                        diff: diff,
-                        ignoresWhitespace: appState.ignoresWhitespaceInDiff,
-                        toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
-                        presentation: appState.diffPresentation,
-                        setPresentation: appState.setDiffPresentation,
-                        jumpToSource: { line in
-                            appState.jumpToSource(repositoryID: repository.id, path: selection.path, line: line)
-                        },
-                        openComparison: { renderModel in
-                            openDiffComparison(
-                                selection: selection,
-                                repository: repository,
-                                diff: diff,
-                                renderModel: renderModel
-                            )
-                        },
-                        fontSize: CGFloat(appState.fileContentFontSize)
-                    )
-                    .id("\(repository.id):\(selection.id)")
+                    diffContent(diff, selection: selection, repository: repository)
                 } else if let error = appState.diffErrorMessage, !appState.isLoadingDiff {
                     ContentUnavailableView(
                         "Diff 不可用",
@@ -852,6 +847,52 @@ struct ChangesView: View {
                     .background(.regularMaterial, in: .rect(cornerRadius: 6))
                     .allowsHitTesting(false)
             }
+        }
+    }
+
+    private func diffContent(
+        _ diff: GitFileDiff,
+        selection: GitChangeSelection,
+        repository: RegisteredRepository
+    ) -> some View {
+        let context = ChangesDiffReturnPosition.Context(
+            workspacePath: appState.workspace?.path,
+            repositoryID: repository.id,
+            selection: selection,
+            diff: diff,
+            presentation: appState.diffPresentation,
+            fontSize: CGFloat(appState.fileContentFontSize)
+        )
+        let saved = appState.changesDiffReturnPosition
+        let initialPosition = saved?.context == context ? saved?.readingPosition : nil
+        return GitDiffView(
+            diff: diff,
+            ignoresWhitespace: appState.ignoresWhitespaceInDiff,
+            toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
+            presentation: context.presentation,
+            setPresentation: appState.setDiffPresentation,
+            jumpToSource: { position in
+                appState.jumpToSource(repositoryID: repository.id, path: selection.path, line: position.sourceLine)
+                if appState.selectedSection == .files {
+                    appState.changesDiffReturnPosition = ChangesDiffReturnPosition(
+                        context: context, readingPosition: position
+                    )
+                }
+            },
+            openComparison: { renderModel in
+                openDiffComparison(
+                    selection: selection,
+                    repository: repository,
+                    diff: diff,
+                    renderModel: renderModel
+                )
+            },
+            fontSize: context.fontSize,
+            initialReadingPosition: initialPosition
+        )
+        .id("\(repository.id):\(selection.id)")
+        .onAppear {
+            appState.changesDiffReturnPosition = nil
         }
     }
 
@@ -1660,11 +1701,11 @@ private struct GitDiffComparisonContent: View {
                 diff: diff,
                 ignoresWhitespace: appState.ignoresWhitespaceInDiff,
                 toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
-                jumpToSource: { line in
+                jumpToSource: { position in
                     appState.jumpToSource(
                         repositoryID: repository.id,
                         path: selection.path,
-                        line: line
+                        line: position.sourceLine
                     )
                 },
                 lockedPresentation: .sideBySide,

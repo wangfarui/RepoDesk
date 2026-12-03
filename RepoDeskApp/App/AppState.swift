@@ -116,6 +116,7 @@ final class AppState {
     var selectedChange: GitChangeSelection?
     var selectedChangeRepositoryID: RegisteredRepository.ID?
     var currentDiff: GitFileDiff?
+    var changesDiffReturnPosition: ChangesDiffReturnPosition?
     var diffErrorMessage: String?
     var isLoadingDiff = false
     var ignoresWhitespaceInDiff = false
@@ -1040,7 +1041,7 @@ final class AppState {
         if repositoryChanged {
             selectedRepositoryID = id
         }
-        if repositoryChanged || changesSelectionChanged {
+        if changesSelectionChanged {
             diffRequestID = nil
             isLoadingDiff = false
             selectedChangeRepositoryID = id
