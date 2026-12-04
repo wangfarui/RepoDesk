@@ -196,6 +196,7 @@ final class AppState {
     var historyCommitSelection = HistoryCommitSelection()
     var selectedHistoryChanges: GitHistorySelectedChanges?
     var selectedHistoryFileDiff: GitHistorySelectedFileDiff?
+    var historyDiffReturnPosition: HistoryDiffReturnPosition?
     var selectedCommitHashes: Set<String> {
         historyCommitSelection.hashes.isEmpty ? Set(selectedCommitHash.map { [$0] } ?? []) : historyCommitSelection.hashes
     }
@@ -4991,6 +4992,51 @@ final class AppState {
         guard commitDiffRequestID == requestID else { return }
         commitDiffRequestID = nil
         isLoadingCommitDiff = false
+    }
+
+    var historyDiffSelection: HistoryDiffReturnPosition.Selection? {
+        guard let repositoryID = selectedRepositoryID, let file = selectedCommitFile else { return nil }
+        return HistoryDiffReturnPosition.Selection(
+            workspacePath: workspace?.path,
+            repositoryID: repositoryID,
+            commitHashes: selectedCommitHashes,
+            file: file
+        )
+    }
+
+    func historyDiffContext(
+        for comparison: HistoryDiffReturnPosition.Comparison,
+        entryID: String? = nil
+    ) -> HistoryDiffReturnPosition.Context? {
+        guard let selection = historyDiffSelection else { return nil }
+        return HistoryDiffReturnPosition.Context(
+            selection: selection,
+            comparison: comparison,
+            entryID: entryID,
+            fontSize: CGFloat(fileContentFontSize)
+        )
+    }
+
+    func historyDiffReadingPosition(for context: HistoryDiffReturnPosition.Context?) -> GitDiffReadingPosition? {
+        guard let saved = historyDiffReturnPosition, saved.context == context else { return nil }
+        return saved.readingPosition
+    }
+
+    func jumpFromHistoryDiff(
+        _ context: HistoryDiffReturnPosition.Context?,
+        to path: String,
+        position: GitDiffReadingPosition,
+        highlightsLine: Bool
+    ) {
+        guard let context else { return }
+        jumpToSource(
+            repositoryID: context.selection.repositoryID,
+            path: path,
+            line: highlightsLine ? position.sourceLine : nil,
+            highlightsLine: highlightsLine
+        )
+        guard selectedSection == .files else { return }
+        historyDiffReturnPosition = HistoryDiffReturnPosition(context: context, readingPosition: position)
     }
 
     func jumpToSource(

@@ -200,7 +200,7 @@ struct GitMergeDiffView: View {
     let branchNames: HistoryMergeBranchNames
     let ignoresWhitespace: Bool
     let toggleIgnoreWhitespace: () -> Void
-    let jumpToSource: (Int?) -> Void
+    let jumpToSource: (GitDiffReadingPosition) -> Void
     let canJumpToSource: Bool
     let blame: [GitHistoryBlameSide: [Int: GitBlameLine]]
     private let blameColorScales: [GitHistoryBlameSide: GitBlameColorScale]
@@ -217,6 +217,8 @@ struct GitMergeDiffView: View {
     @State private var selectedChangeIndex = 0
     @State private var scrollRequest: GitDiffScrollRequest?
     @State private var verticalViewport = GitDiffVerticalViewport.zero
+    @State private var verticalScrollPosition = GitDiffScrollPositionReader()
+    @State private var initialTopOffset: CGFloat
     @State private var manualNavigationCursor: GitDiffHunkNavigationCursor?
     @State private var horizontalScrollSynchronization = GitDiffHorizontalScrollSynchronization()
     @State private var contentFindState = ContentFindState()
@@ -228,13 +230,14 @@ struct GitMergeDiffView: View {
         diff: GitMergeFileDiff,
         ignoresWhitespace: Bool,
         toggleIgnoreWhitespace: @escaping () -> Void,
-        jumpToSource: @escaping (Int?) -> Void,
+        jumpToSource: @escaping (GitDiffReadingPosition) -> Void,
         canJumpToSource: Bool = true,
         blame: [GitHistoryBlameSide: [Int: GitBlameLine]] = [:],
         toggleBlame: @escaping (GitHistoryBlameSide) -> (() -> Void)? = { _ in nil },
         fontSize: CGFloat = NSFont.systemFontSize,
         expandedGapIDs: Binding<Set<String>>? = nil,
-        branchNames: HistoryMergeBranchNames = HistoryMergeBranchNames()
+        branchNames: HistoryMergeBranchNames = HistoryMergeBranchNames(),
+        initialReadingPosition: GitDiffReadingPosition? = nil
     ) {
         self.diff = diff
         self.branchNames = branchNames
@@ -253,7 +256,13 @@ struct GitMergeDiffView: View {
         let renderModel = GitMergeDiffRenderModel(diff: diff)
         self.renderModel = renderModel
         controlledExpandedGapIDs = expandedGapIDs
-        let resolvedGapIDs = (expandedGapIDs?.wrappedValue ?? []).intersection(renderModel.gapIDs)
+        let resolvedGapIDs = (expandedGapIDs?.wrappedValue ?? initialReadingPosition?.expandedGapIDs ?? [])
+            .intersection(renderModel.gapIDs)
+        _initialTopOffset = State(initialValue: initialReadingPosition?.topOffset ?? 0)
+        if let line = initialReadingPosition?.sourceLine {
+            let changeIndex = renderModel.rows.filter(\.isChanged).firstIndex { $0.result?.number == line }
+            _selectedChangeIndex = State(initialValue: changeIndex ?? 0)
+        }
         _expandedGapIDs = State(initialValue: resolvedGapIDs)
         let displayRows = renderModel.displayRows(expandedGapIDs: resolvedGapIDs)
         _displayRows = State(initialValue: displayRows)
@@ -299,6 +308,7 @@ struct GitMergeDiffView: View {
         .onChange(of: diff) { _, _ in
             selectedChangeIndex = 0
             scrollRequest = nil
+            initialTopOffset = 0
             verticalViewport = .zero
             manualNavigationCursor = nil
             horizontalScrollSynchronization.reset()
@@ -368,10 +378,15 @@ struct GitMergeDiffView: View {
             .help(ignoresWhitespace ? "当前忽略空白变化" : "忽略空白变化")
             if canJumpToSource {
                 Button("跳转到源文件", systemImage: "arrow.turn.down.right") {
-                    jumpToSource(selectedResultLine)
+                    jumpToSource(GitDiffReadingPosition(
+                        sourceLine: selectedResultLine,
+                        topOffset: verticalScrollPosition.topOffset,
+                        expandedGapIDs: currentExpandedGapIDs
+                    ))
                 }
                 .labelStyle(.iconOnly)
                 .help("Jump To Source")
+                .accessibilityIdentifier("RepoDesk.MergeDiff.JumpToSource")
             }
         }
         .padding(.horizontal, 12)
@@ -384,6 +399,8 @@ struct GitMergeDiffView: View {
             GitDiffVerticalScrollView(
                 identifier: "RepoDesk.MergeDiffVerticalScroll",
                 contentHeight: contentHeight,
+                initialTopOffset: initialTopOffset,
+                positionReader: verticalScrollPosition,
                 requestID: activeContentSearchTarget == nil
                     ? scrollRequest?.id
                     : contentFindState.navigationRequestID,
