@@ -116,6 +116,7 @@ final class AppState {
     var selectedChange: GitChangeSelection?
     var selectedChangeRepositoryID: RegisteredRepository.ID?
     var currentDiff: GitFileDiff?
+    var changesDiffReturnPosition: ChangesDiffReturnPosition?
     var diffErrorMessage: String?
     var isLoadingDiff = false
     var ignoresWhitespaceInDiff = false
@@ -195,6 +196,7 @@ final class AppState {
     var historyCommitSelection = HistoryCommitSelection()
     var selectedHistoryChanges: GitHistorySelectedChanges?
     var selectedHistoryFileDiff: GitHistorySelectedFileDiff?
+    var historyDiffReturnPosition: HistoryDiffReturnPosition?
     var selectedCommitHashes: Set<String> {
         historyCommitSelection.hashes.isEmpty ? Set(selectedCommitHash.map { [$0] } ?? []) : historyCommitSelection.hashes
     }
@@ -1040,7 +1042,7 @@ final class AppState {
         if repositoryChanged {
             selectedRepositoryID = id
         }
-        if repositoryChanged || changesSelectionChanged {
+        if changesSelectionChanged {
             diffRequestID = nil
             isLoadingDiff = false
             selectedChangeRepositoryID = id
@@ -1557,7 +1559,8 @@ final class AppState {
                     remote: remote,
                     targetRemoteBranch: target,
                     remoteBranches: [],
-                    targetExists: !context.pushSetsUpstream,
+                    targetExists: !context.pushCreatesRemoteBranch,
+                    setsUpstream: context.pushSetsUpstream,
                     commits: [],
                     blockingMessage: nil
                 )
@@ -2010,7 +2013,8 @@ final class AppState {
             branch: preparation.localBranch,
             pushRemote: preparation.remote,
             pushTargetBranch: preparation.targetRemoteBranch,
-            pushSetsUpstream: preparation.createsRemoteBranch
+            pushSetsUpstream: preparation.setsUpstream,
+            pushCreatesRemoteBranch: preparation.createsRemoteBranch
         )
         branchOperationErrorMessage = nil
         branchOperationStatusMessage = nil
@@ -2022,7 +2026,7 @@ final class AppState {
                 localBranch: preparation.localBranch,
                 remote: preparation.remote,
                 remoteBranch: preparation.targetRemoteBranch,
-                setUpstream: preparation.createsRemoteBranch
+                setUpstream: preparation.setsUpstream
             )
         } catch {
             guard gitRemoteOperationState == .running(context) else { return false }
@@ -2033,7 +2037,7 @@ final class AppState {
         guard gitRemoteOperationState == .running(context) else { return false }
         await refreshAfterGitRemoteOperation(repository)
         guard gitRemoteOperationState == .running(context) else { return false }
-        if outcome == .upToDate && !preparation.createsRemoteBranch {
+        if outcome == .upToDate && !preparation.createsRemoteBranch && !preparation.setsUpstream {
             setGitRemoteOperationState(.noChangesToPush(context))
         } else {
             setGitRemoteOperationState(
@@ -4990,10 +4994,56 @@ final class AppState {
         isLoadingCommitDiff = false
     }
 
+    var historyDiffSelection: HistoryDiffReturnPosition.Selection? {
+        guard let repositoryID = selectedRepositoryID, let file = selectedCommitFile else { return nil }
+        return HistoryDiffReturnPosition.Selection(
+            workspacePath: workspace?.path,
+            repositoryID: repositoryID,
+            commitHashes: selectedCommitHashes,
+            file: file
+        )
+    }
+
+    func historyDiffContext(
+        for comparison: HistoryDiffReturnPosition.Comparison,
+        entryID: String? = nil
+    ) -> HistoryDiffReturnPosition.Context? {
+        guard let selection = historyDiffSelection else { return nil }
+        return HistoryDiffReturnPosition.Context(
+            selection: selection,
+            comparison: comparison,
+            entryID: entryID,
+            fontSize: CGFloat(fileContentFontSize)
+        )
+    }
+
+    func historyDiffReadingPosition(for context: HistoryDiffReturnPosition.Context?) -> GitDiffReadingPosition? {
+        guard let saved = historyDiffReturnPosition, saved.context == context else { return nil }
+        return saved.readingPosition
+    }
+
+    func jumpFromHistoryDiff(
+        _ context: HistoryDiffReturnPosition.Context?,
+        to path: String,
+        position: GitDiffReadingPosition,
+        highlightsLine: Bool
+    ) {
+        guard let context else { return }
+        jumpToSource(
+            repositoryID: context.selection.repositoryID,
+            path: path,
+            line: highlightsLine ? position.sourceLine : nil,
+            highlightsLine: highlightsLine
+        )
+        guard selectedSection == .files else { return }
+        historyDiffReturnPosition = HistoryDiffReturnPosition(context: context, readingPosition: position)
+    }
+
     func jumpToSource(
         repositoryID: RegisteredRepository.ID,
         path: String,
-        line: Int?
+        line: Int?,
+        highlightsLine: Bool = false
     ) {
         guard let repository = repositories.first(where: { $0.id == repositoryID }),
               let repositoryURL = repositoryURL(for: repository) else {
@@ -5006,6 +5056,10 @@ final class AppState {
             return
         }
         selectFile(fileURL, line: line)
+        if highlightsLine, let line, line > 0 {
+            if showsMarkdownPreview { setMarkdownPreview(false) }
+            selectedSourceNavigationRequest = NativeTextNavigationRequest(line: line, highlightsLine: true)
+        }
         selectSection(.files)
     }
 

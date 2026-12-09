@@ -3,7 +3,7 @@ import SwiftUI
 @MainActor
 struct HistorySelectionDiffView: View {
     @Bindable var appState: AppState
-    @State private var selectedEntryHash: String?
+    @State private var selectedEntryID: String?
 
     var body: some View {
         Group {
@@ -21,8 +21,9 @@ struct HistorySelectionDiffView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading).padding(8)
                             }
                             entryPicker(comparison.entries.map(\.change))
-                            if let entry = comparison.entries.first(where: { $0.id == selectedEntryHash }) ?? comparison.entries.first {
-                                diffView(entry.diff)
+                            if let entry = comparison.entries.first(where: { $0.id == preferredEntryID }) ?? comparison.entries.first {
+                                diffView(entry.diff, entryID: entry.id)
+                                    .id(entry.id)
                             }
                         }
                     }
@@ -33,13 +34,13 @@ struct HistorySelectionDiffView: View {
                 ContentUnavailableView("选择一个改动文件", systemImage: "doc.text.magnifyingglass")
             }
         }
-        .onChange(of: appState.selectedCommitFile?.id) { _, _ in selectedEntryHash = nil }
+        .onChange(of: appState.historyDiffSelection) { _, _ in selectedEntryID = nil }
     }
 
     private func entryPicker(_ entries: [GitHistorySelectedEntry]) -> some View {
         Picker("所选提交的改动", selection: Binding(
-            get: { entries.first(where: { $0.id == selectedEntryHash })?.id ?? entries.first?.id ?? "" },
-            set: { selectedEntryHash = $0 }
+            get: { entries.first(where: { $0.id == preferredEntryID })?.id ?? entries.first?.id ?? "" },
+            set: { selectedEntryID = $0 }
         )) {
             ForEach(entries) { entry in
                 Text("\(entry.id.prefix(8)) · \(entry.detail.summary.subject)").tag(entry.id)
@@ -47,22 +48,40 @@ struct HistorySelectionDiffView: View {
         }.padding(8)
     }
 
-    private func diffView(_ diff: GitFileDiff) -> some View {
-        GitDiffView(diff: diff, ignoresWhitespace: appState.ignoresWhitespaceInDiff,
+    private var preferredEntryID: String? {
+        if let selectedEntryID { return selectedEntryID }
+        guard let saved = appState.historyDiffReturnPosition,
+              saved.context.selection == appState.historyDiffSelection else { return nil }
+        return saved.context.entryID
+    }
+
+    private func diffView(_ diff: GitFileDiff, entryID: String? = nil) -> some View {
+        let context = appState.historyDiffContext(for: .file(diff), entryID: entryID)
+        return GitDiffView(
+            diff: diff,
+            ignoresWhitespace: appState.ignoresWhitespaceInDiff,
             toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
-            jumpToSource: { _ in
-                if let id = appState.selectedRepositoryID {
-                    // Aggregated line numbers belong to a synthetic version, not the worktree.
-                    appState.jumpToSource(repositoryID: id, path: diff.path, line: nil)
-                }
-            }, lockedPresentation: .sideBySide, fontSize: CGFloat(appState.fileContentFontSize))
+            jumpToSource: { position in
+                // Aggregated line numbers belong to a synthetic version, not the worktree.
+                appState.jumpFromHistoryDiff(context, to: diff.path, position: position, highlightsLine: false)
+            },
+            lockedPresentation: .sideBySide,
+            fontSize: CGFloat(appState.fileContentFontSize),
+            initialReadingPosition: appState.historyDiffReadingPosition(for: context)
+        )
+        .onAppear {
+            if appState.historyDiffReturnPosition != nil {
+                selectedEntryID = entryID
+                appState.historyDiffReturnPosition = nil
+            }
+        }
     }
 
     private func jarDiff(file: GitCommitFile, entries: [GitHistorySelectedEntry]) -> some View {
         VStack(spacing: 0) {
             Text("JAR 文件按所选提交逐次查看。").font(.caption).foregroundStyle(.secondary).padding(8)
             entryPicker(entries)
-            if let entry = entries.first(where: { $0.id == selectedEntryHash }) ?? entries.first,
+            if let entry = entries.first(where: { $0.id == selectedEntryID }) ?? entries.first,
                let repository = appState.selectedRepository, let url = appState.repositoryURL(for: repository) {
                 HistoryJarDiffView(repositoryURL: url, hash: entry.detail.summary.hash, file: entry.file,
                     parentHashes: entry.detail.parentHashes, ignoresWhitespace: appState.ignoresWhitespaceInDiff,

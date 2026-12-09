@@ -558,7 +558,7 @@ struct GitDiffView: View {
     let toggleIgnoreWhitespace: () -> Void
     let presentation: GitDiffPresentation
     let setPresentation: (GitDiffPresentation) -> Void
-    let jumpToSource: (Int?) -> Void
+    let jumpToSource: (GitDiffReadingPosition) -> Void
     let canJumpToSource: Bool
     let lockedPresentation: GitDiffPresentation?
     let openComparison: ((GitDiffRenderModel) -> Void)?
@@ -577,6 +577,8 @@ struct GitDiffView: View {
     @State private var selectedHunkIndex = 0
     @State private var scrollRequest: GitDiffScrollRequest?
     @State private var verticalViewport = GitDiffVerticalViewport.zero
+    @State private var verticalScrollPosition = GitDiffScrollPositionReader()
+    @State private var initialTopOffset: CGFloat
     @State private var manualNavigationCursor: GitDiffHunkNavigationCursor?
     @State private var sideHorizontalScrollSynchronization = GitDiffHorizontalScrollSynchronization()
     @State private var viewportAnchorRequestID: UUID?
@@ -593,7 +595,7 @@ struct GitDiffView: View {
         toggleIgnoreWhitespace: @escaping () -> Void,
         presentation: GitDiffPresentation = .unified,
         setPresentation: @escaping (GitDiffPresentation) -> Void = { _ in },
-        jumpToSource: @escaping (Int?) -> Void,
+        jumpToSource: @escaping (GitDiffReadingPosition) -> Void,
         canJumpToSource: Bool = true,
         lockedPresentation: GitDiffPresentation? = nil,
         openComparison: ((GitDiffRenderModel) -> Void)? = nil,
@@ -603,7 +605,8 @@ struct GitDiffView: View {
         toggleNewBlame: (() -> Void)? = nil,
         fontSize: CGFloat = NSFont.systemFontSize,
         renderModel: GitDiffRenderModel? = nil,
-        expandedGapIDs: Binding<Set<String>>? = nil
+        expandedGapIDs: Binding<Set<String>>? = nil,
+        initialReadingPosition: GitDiffReadingPosition? = nil
     ) {
         self.diff = diff
         self.ignoresWhitespace = ignoresWhitespace
@@ -626,9 +629,11 @@ struct GitDiffView: View {
         let resolvedRenderModel = renderModel ?? GitDiffRenderModel(diff: diff)
         self.renderModel = resolvedRenderModel
         controlledExpandedGapIDs = expandedGapIDs
-        let resolvedExpandedGapIDs = (expandedGapIDs?.wrappedValue ?? [])
+        let resolvedExpandedGapIDs = (expandedGapIDs?.wrappedValue ?? initialReadingPosition?.expandedGapIDs ?? [])
             .intersection(resolvedRenderModel.gapIDs)
         _expandedGapIDs = State(initialValue: resolvedExpandedGapIDs)
+        _selectedNewLine = State(initialValue: initialReadingPosition?.sourceLine)
+        _initialTopOffset = State(initialValue: initialReadingPosition?.topOffset ?? 0)
         let shouldBuildSelectableText = Self.shouldBuildSelectableText(
             for: resolvedRenderModel,
             expandedGapIDs: resolvedExpandedGapIDs
@@ -704,6 +709,7 @@ struct GitDiffView: View {
                 : GitDiffSelectableTextModels.empty
             selectedHunkIndex = 0
             scrollRequest = nil
+            initialTopOffset = 0
             verticalViewport = .zero
             manualNavigationCursor = nil
             viewportAnchorRequestID = nil
@@ -714,12 +720,12 @@ struct GitDiffView: View {
             viewportAnchorRequestID = UUID()
             refreshSelectableText(for: effectivePresentation)
         }
-        .onAppear { selectedNewLine = firstNewLine }
         .onChange(of: fontSize) { _, _ in
             refreshSelectableText(for: effectivePresentation)
         }
         .onChange(of: effectivePresentation) { _, nextPresentation in
             refreshSelectableText(for: nextPresentation)
+            initialTopOffset = 0
             verticalViewport = .zero
             manualNavigationCursor = nil
             if contentFindState.isPresented {
@@ -797,10 +803,15 @@ struct GitDiffView: View {
             .help(ignoresWhitespace ? "当前忽略空白变化" : "忽略空白变化")
             if canJumpToSource {
                 Button("跳转到源文件", systemImage: "arrow.turn.down.right") {
-                    jumpToSource(selectedNewLine ?? firstNewLine)
+                    jumpToSource(GitDiffReadingPosition(
+                        sourceLine: selectedNewLine ?? firstNewLine,
+                        topOffset: verticalScrollPosition.topOffset,
+                        expandedGapIDs: currentExpandedGapIDs
+                    ))
                 }
                 .labelStyle(.iconOnly)
                 .help("Jump To Source")
+                .accessibilityIdentifier("RepoDesk.Diff.JumpToSource")
             }
         }
         .padding(.horizontal, 12)
@@ -828,6 +839,8 @@ struct GitDiffView: View {
             GitDiffVerticalScrollView(
                 identifier: "RepoDesk.UnifiedDiffVerticalScroll",
                 contentHeight: contentHeight,
+                initialTopOffset: initialTopOffset,
+                positionReader: verticalScrollPosition,
                 requestID: activeContentSearchTarget == nil
                     ? scrollRequest?.id
                     : contentFindState.navigationRequestID,
@@ -904,6 +917,8 @@ struct GitDiffView: View {
             GitDiffVerticalScrollView(
                 identifier: "RepoDesk.SideBySideDiffVerticalScroll",
                 contentHeight: contentHeight,
+                initialTopOffset: initialTopOffset,
+                positionReader: verticalScrollPosition,
                 requestID: activeContentSearchTarget == nil
                     ? scrollRequest?.id
                     : contentFindState.navigationRequestID,
@@ -2126,6 +2141,25 @@ struct GitDiffVerticalNavigationTarget: Equatable {
     let height: CGFloat
 }
 
+struct GitDiffReadingPosition {
+    let sourceLine: Int?
+    let topOffset: CGFloat
+    let expandedGapIDs: Set<String>
+}
+
+@MainActor
+final class GitDiffScrollPositionReader {
+    weak var scrollView: NSScrollView?
+
+    var topOffset: CGFloat {
+        guard let scrollView, let document = scrollView.documentView else { return 0 }
+        let bounds = scrollView.contentView.bounds
+        let maximumOffset = max(0, document.bounds.height - bounds.height)
+        let offset = document.isFlipped ? bounds.minY : maximumOffset - bounds.minY
+        return min(maximumOffset, max(0, offset))
+    }
+}
+
 struct GitDiffVerticalViewport: Equatable {
     let offset: CGFloat
     let height: CGFloat
@@ -2513,6 +2547,8 @@ struct GitDiffHorizontalScrollView<Content: View>: NSViewRepresentable {
 struct GitDiffVerticalScrollView<Content: View>: NSViewRepresentable {
     let identifier: String
     let contentHeight: CGFloat
+    let initialTopOffset: CGFloat
+    let positionReader: GitDiffScrollPositionReader?
     let requestID: UUID?
     let target: GitDiffVerticalNavigationTarget?
     @Binding var viewport: GitDiffVerticalViewport
@@ -2524,6 +2560,8 @@ struct GitDiffVerticalScrollView<Content: View>: NSViewRepresentable {
     init(
         identifier: String,
         contentHeight: CGFloat,
+        initialTopOffset: CGFloat = 0,
+        positionReader: GitDiffScrollPositionReader? = nil,
         requestID: UUID?,
         target: GitDiffVerticalNavigationTarget?,
         viewport: Binding<GitDiffVerticalViewport>,
@@ -2534,6 +2572,8 @@ struct GitDiffVerticalScrollView<Content: View>: NSViewRepresentable {
     ) {
         self.identifier = identifier
         self.contentHeight = contentHeight
+        self.initialTopOffset = initialTopOffset
+        self.positionReader = positionReader
         self.requestID = requestID
         self.target = target
         _viewport = viewport
@@ -2562,6 +2602,7 @@ struct GitDiffVerticalScrollView<Content: View>: NSViewRepresentable {
         scrollView.documentView = hostingView
         context.coordinator.hostingView = hostingView
         context.coordinator.observe(scrollView.contentView)
+        positionReader?.scrollView = scrollView
         return scrollView
     }
 
@@ -2609,7 +2650,10 @@ struct GitDiffVerticalScrollView<Content: View>: NSViewRepresentable {
             DispatchQueue.main.async {
                 context.coordinator.performProgrammaticScroll {
                     resizeDocument(hostingView, in: scrollView)
-                    scroll(toTopIn: scrollView, documentView: hostingView)
+                    scroll(toTopOffset: initialTopOffset, in: scrollView, documentView: hostingView)
+                }
+                if initialTopOffset > 0 {
+                    context.coordinator.publish(scrollView.contentView.bounds, isManual: true)
                 }
             }
         }
@@ -2642,19 +2686,8 @@ struct GitDiffVerticalScrollView<Content: View>: NSViewRepresentable {
         documentView: NSView
     ) {
         let viewportHeight = scrollView.contentView.bounds.height
-        let maximumOffset = max(0, documentView.bounds.height - viewportHeight)
         let centeredOffset = target.offset - max(0, (viewportHeight - target.height) / 2)
-        let clampedOffset = min(max(0, centeredOffset), maximumOffset)
-        let verticalOffset = documentView.isFlipped
-            ? clampedOffset
-            : maximumOffset - clampedOffset
-        scrollView.contentView.scroll(
-            to: NSPoint(
-                x: scrollView.contentView.bounds.origin.x,
-                y: verticalOffset
-            )
-        )
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scroll(toTopOffset: centeredOffset, in: scrollView, documentView: documentView)
     }
 
     private func scroll(
@@ -2664,31 +2697,20 @@ struct GitDiffVerticalScrollView<Content: View>: NSViewRepresentable {
         documentView: NSView
     ) {
         guard targetCenters.indices.contains(anchor.targetIndex) else { return }
-        let viewportHeight = scrollView.contentView.bounds.height
-        let maximumOffset = max(0, documentView.bounds.height - viewportHeight)
         let requestedTopOffset = targetCenters[anchor.targetIndex] - anchor.viewportOffset
-        let clampedTopOffset = min(max(0, requestedTopOffset), maximumOffset)
-        let verticalOffset = documentView.isFlipped
-            ? clampedTopOffset
-            : maximumOffset - clampedTopOffset
-        scrollView.contentView.scroll(
-            to: NSPoint(
-                x: scrollView.contentView.bounds.origin.x,
-                y: verticalOffset
-            )
-        )
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scroll(toTopOffset: requestedTopOffset, in: scrollView, documentView: documentView)
     }
 
-    private func scroll(toTopIn scrollView: NSScrollView, documentView: NSView) {
+    private func scroll(toTopOffset offset: CGFloat, in scrollView: NSScrollView, documentView: NSView) {
         let maximumOffset = max(
             0,
             documentView.bounds.height - scrollView.contentView.bounds.height
         )
+        let topOffset = min(maximumOffset, max(0, offset))
         scrollView.contentView.scroll(
             to: NSPoint(
                 x: scrollView.contentView.bounds.origin.x,
-                y: documentView.isFlipped ? 0 : maximumOffset
+                y: documentView.isFlipped ? topOffset : maximumOffset - topOffset
             )
         )
         scrollView.reflectScrolledClipView(scrollView.contentView)

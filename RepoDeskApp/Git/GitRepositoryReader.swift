@@ -1145,6 +1145,7 @@ struct SystemGitRepositoryReader: GitRepositoryReading {
                 targetRemoteBranch: target,
                 remoteBranches: remoteBranchNames,
                 targetExists: remoteBranchNames.contains(target),
+                setsUpstream: upstream == nil,
                 commits: [],
                 blockingMessage: "'\(target)' 不是有效的远程 Branch 名称。"
             )
@@ -1183,6 +1184,7 @@ struct SystemGitRepositoryReader: GitRepositoryReading {
             targetRemoteBranch: target,
             remoteBranches: remoteBranchNames,
             targetExists: targetExists,
+            setsUpstream: upstream == nil,
             commits: GitHistoryParser.parse(commitData),
             blockingMessage: blockingMessage
         )

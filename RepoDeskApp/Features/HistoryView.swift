@@ -1,6 +1,30 @@
 import AppKit
 import SwiftUI
 
+struct HistoryDiffReturnPosition {
+    struct Selection: Equatable {
+        let workspacePath: String?
+        let repositoryID: RegisteredRepository.ID
+        let commitHashes: Set<String>
+        let file: GitCommitFile
+    }
+
+    enum Comparison: Equatable {
+        case file(GitFileDiff)
+        case merge(GitMergeFileDiff)
+    }
+
+    struct Context: Equatable {
+        let selection: Selection
+        let comparison: Comparison
+        let entryID: String?
+        let fontSize: CGFloat
+    }
+
+    let context: Context
+    let readingPosition: GitDiffReadingPosition
+}
+
 @MainActor
 struct HistoryView: View {
     @Bindable var appState: AppState
@@ -735,38 +759,14 @@ struct HistoryView: View {
                         fontSize: CGFloat(appState.fileContentFontSize)
                     )
                     .id("\(repository.id):\(hash):\(file.path)")
-                } else if let repository = appState.selectedRepository,
-                   let file = appState.selectedCommitFile,
-                   let diff = appState.mergeCommitFileDiff {
-                    GitMergeDiffView(
-                        diff: diff,
-                        ignoresWhitespace: appState.ignoresWhitespaceInDiff,
-                        toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
-                        jumpToSource: { line in
-                            appState.jumpToSource(repositoryID: repository.id, path: file.path, line: line)
-                        },
-                        blame: historyBlameAnnotations,
-                        toggleBlame: historyBlameToggle,
-                        fontSize: CGFloat(appState.fileContentFontSize),
-                        branchNames: HistoryMergeBranchNames(detail: appState.selectedCommitDetail)
-                    )
-                } else if let repository = appState.selectedRepository,
-                          let file = appState.selectedCommitFile,
+                } else if let file = appState.selectedCommitFile,
+                          appState.selectedRepository != nil,
+                          let diff = appState.mergeCommitFileDiff {
+                    mergeDiffView(diff, file: file)
+                } else if let file = appState.selectedCommitFile,
+                          appState.selectedRepository != nil,
                           let diff = appState.commitFileDiff {
-                    GitDiffView(
-                        diff: diff,
-                        ignoresWhitespace: appState.ignoresWhitespaceInDiff,
-                        toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
-                        jumpToSource: { line in
-                            appState.jumpToSource(repositoryID: repository.id, path: file.path, line: line)
-                        },
-                        lockedPresentation: .sideBySide,
-                        oldBlame: historyBlameAnnotations[.target],
-                        newBlame: historyBlameAnnotations[.result],
-                        toggleOldBlame: historyBlameToggle(.target),
-                        toggleNewBlame: historyBlameToggle(.result),
-                        fontSize: CGFloat(appState.fileContentFontSize)
-                    )
+                    fileDiffView(diff, file: file)
                 } else {
                     ContentUnavailableView(
                         appState.selectedCommitHash == nil ? "选择一个 Commit" : "选择一个改动文件",
@@ -815,6 +815,44 @@ struct HistoryView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func fileDiffView(_ diff: GitFileDiff, file: GitCommitFile) -> some View {
+        let context = appState.historyDiffContext(for: .file(diff))
+        return GitDiffView(
+            diff: diff,
+            ignoresWhitespace: appState.ignoresWhitespaceInDiff,
+            toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
+            jumpToSource: { position in
+                appState.jumpFromHistoryDiff(context, to: file.path, position: position, highlightsLine: true)
+            },
+            lockedPresentation: .sideBySide,
+            oldBlame: historyBlameAnnotations[.target],
+            newBlame: historyBlameAnnotations[.result],
+            toggleOldBlame: historyBlameToggle(.target),
+            toggleNewBlame: historyBlameToggle(.result),
+            fontSize: CGFloat(appState.fileContentFontSize),
+            initialReadingPosition: appState.historyDiffReadingPosition(for: context)
+        )
+        .onAppear { appState.historyDiffReturnPosition = nil }
+    }
+
+    private func mergeDiffView(_ diff: GitMergeFileDiff, file: GitCommitFile) -> some View {
+        let context = appState.historyDiffContext(for: .merge(diff))
+        return GitMergeDiffView(
+            diff: diff,
+            ignoresWhitespace: appState.ignoresWhitespaceInDiff,
+            toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
+            jumpToSource: { position in
+                appState.jumpFromHistoryDiff(context, to: file.path, position: position, highlightsLine: true)
+            },
+            blame: historyBlameAnnotations,
+            toggleBlame: historyBlameToggle,
+            fontSize: CGFloat(appState.fileContentFontSize),
+            branchNames: HistoryMergeBranchNames(detail: appState.selectedCommitDetail),
+            initialReadingPosition: appState.historyDiffReadingPosition(for: context)
+        )
+        .onAppear { appState.historyDiffReturnPosition = nil }
     }
 
     private var historyBlameAnnotations: [GitHistoryBlameSide: [Int: GitBlameLine]] {

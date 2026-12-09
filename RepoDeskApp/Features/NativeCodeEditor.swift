@@ -47,12 +47,61 @@ private final class NativeCodeTextView: NSTextView {
     var isComposingText: Bool { isSettingMarkedText || hasMarkedText() }
     var compositionEndedHandler: (() -> Void)?
     var windowAttachmentHandler: (() -> Void)?
+    private var navigationHighlightOffset: Int?
+    private var navigationHighlightTask: Task<Void, Never>?
 
     override var undoManager: UndoManager? { documentUndoManager }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil { windowAttachmentHandler?() }
+    }
+
+    func highlightNavigationLine(at offset: Int) {
+        clearNavigationHighlight()
+        navigationHighlightOffset = offset
+        needsDisplay = true
+        navigationHighlightTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.clearNavigationHighlight()
+        }
+    }
+
+    func clearNavigationHighlight() {
+        guard navigationHighlightOffset != nil else { return }
+        navigationHighlightTask?.cancel()
+        navigationHighlightTask = nil
+        navigationHighlightOffset = nil
+        needsDisplay = true
+    }
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let offset = navigationHighlightOffset,
+              let length = textStorage?.length, offset <= length,
+              let layoutManager, let textContainer else { return }
+
+        let lineRect: NSRect
+        if offset < length {
+            layoutManager.ensureLayout(forCharacterRange: NSRange(location: offset, length: 1))
+            let glyph = layoutManager.glyphIndexForCharacter(at: offset)
+            lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        } else {
+            layoutManager.ensureLayout(for: textContainer)
+            lineRect = layoutManager.extraLineFragmentRect
+        }
+
+        let highlight = NSRect(
+            x: rect.minX,
+            y: lineRect.minY + textContainerOrigin.y,
+            width: rect.width,
+            height: lineRect.height
+        ).intersection(rect)
+        if !highlight.isEmpty {
+            NSColor.controlAccentColor.withAlphaComponent(0.24).setFill()
+            highlight.fill()
+        }
     }
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
@@ -725,6 +774,7 @@ struct NativeCodeEditor: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NativeCodeTextView else { return }
         guard isSectionActive else {
+            textView.clearNavigationHighlight()
             context.coordinator.cancelVisibleLineReport()
             context.coordinator.cancelPendingNavigation()
             textView.isJavaNavigationEnabled = false
@@ -771,6 +821,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         let source = text
         let textChanged = context.coordinator.synchronizedText != source
         let sourceChanged = textChanged || contentIdentityChanged
+        if sourceChanged { textView.clearNavigationHighlight() }
         if contentIdentityChanged || (textChanged && isEditable) {
             textView.breakUndoCoalescing()
             textView.undoManager?.removeAllActions()
@@ -1054,7 +1105,10 @@ struct NativeCodeEditor: NSViewRepresentable {
             guard !isApplyingStyle,
                   let textView = notification.object as? NSTextView else { return }
             let source = textView.string
-            if synchronizedText != source { pendingCenterRequestID = nil }
+            if synchronizedText != source {
+                pendingCenterRequestID = nil
+                (textView as? NativeCodeTextView)?.clearNavigationHighlight()
+            }
             synchronizedText = source
             if text.wrappedValue != source { text.wrappedValue = source }
             // Do not replace attributes, restore selections, or fold source while
@@ -1166,10 +1220,11 @@ struct NativeCodeEditor: NSViewRepresentable {
             pendingNavigationRequest = nil
             guard request.id != lastNavigationRequestID else { return }
             cancelVisibleLineReport()
+            (textView as? NativeCodeTextView)?.clearNavigationHighlight()
             if let range = request.range {
                 navigate(to: range)
             } else {
-                navigate(to: request.line)
+                navigate(to: request.line, highlightsLine: request.highlightsLine)
             }
             lastNavigationRequestID = request.id
             restoreFocusIfNeeded(request.id)
@@ -1180,15 +1235,18 @@ struct NativeCodeEditor: NSViewRepresentable {
             }
         }
 
-        private func navigate(to line: Int) {
+        private func navigate(to line: Int, highlightsLine: Bool = false) {
             guard let textView else { return }
             let index = SourceLineIndex(text: textView.string)
-            let line = min(max(1, line), index.lineCount)
-            guard let range = index.contentRange(forLine: line, in: textView.string) else { return }
+            let targetLine = min(max(1, line), index.lineCount)
+            guard let range = index.contentRange(forLine: targetLine, in: textView.string) else { return }
             importFolding?.reveal(range)
             textView.setSelectedRange(NSRange(location: range.location, length: 0))
             textView.window?.makeFirstResponder(textView)
-            center(range, in: textView, showsIndicator: true)
+            center(range, in: textView, showsIndicator: !highlightsLine)
+            if highlightsLine, targetLine == line {
+                (textView as? NativeCodeTextView)?.highlightNavigationLine(at: range.location)
+            }
         }
 
         private func navigate(to sourceRange: JavaSourceRange) {

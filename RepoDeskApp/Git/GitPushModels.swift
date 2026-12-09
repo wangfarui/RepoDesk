@@ -6,13 +6,14 @@ struct GitPushPreparation: Equatable, Sendable {
     let targetRemoteBranch: String
     let remoteBranches: [String]
     let targetExists: Bool
+    let setsUpstream: Bool
     let commits: [GitCommitSummary]
     let blockingMessage: String?
 
     var createsRemoteBranch: Bool { !targetExists }
 
     var canPush: Bool {
-        blockingMessage == nil && (!commits.isEmpty || createsRemoteBranch)
+        blockingMessage == nil && (!commits.isEmpty || createsRemoteBranch || setsUpstream)
     }
 }
 

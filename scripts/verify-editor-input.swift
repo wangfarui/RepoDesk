@@ -8,6 +8,7 @@ private final class InputState {
     var fontSize: CGFloat = 13
     var identity = "first.java"
     var semanticTokens: [JavaSemanticToken] = []
+    var navigationRequest: NativeTextNavigationRequest?
 }
 
 @MainActor private struct InputHost: View {
@@ -16,7 +17,8 @@ private final class InputState {
     var fileExtension = "java"
     var body: some View {
         NativeCodeEditor(text: $state.text, isEditable: true,
-                         style: .source(fileExtension: fileExtension), showsLineNumbers: true,
+                         style: .source(fileExtension: fileExtension),
+                         navigationRequest: state.navigationRequest, showsLineNumbers: true,
                          contentIdentity: state.identity, fontSize: state.fontSize,
                          semanticTokens: state.semanticTokens, usesAsyncSourceStyling: incremental)
     }
@@ -122,10 +124,61 @@ enum VerifyEditorInput {
         check(RepoDeskKeyboardShortcut.isUndoFileDeletion(key: "z", modifiers: .command,
                     selectedSection: .files, canUndo: true, isEditingText: false),
               "File tree deletion undo is no longer available", into: &failures)
+        await verifyNavigationHighlight(into: &failures)
         for failure in failures { print("FAIL: \(failure)") }
         if !failures.isEmpty { exit(1) }
-        print("Editor input verification passed (Java/XML/text, IME refresh and selection, deferred styling, Unicode replacement, no wrapping, Command-Z/Shift-Z, document undo isolation)")
+        print("Editor input and History jump highlight verification passed (Java/XML/text, IME refresh and selection, deferred styling, Unicode replacement, no wrapping, Command-Z/Shift-Z, document undo isolation)")
     }
+    private static func verifyNavigationHighlight(into failures: inout [String]) async {
+        let state = InputState()
+        state.text = "first\n\nthird\n"
+        let host = NSHostingView(rootView: InputHost(state: state, incremental: false, fileExtension: "txt"))
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        await settle()
+
+        guard let view = findTextView(host),
+              let baseline = lineBackground(at: 6, in: view),
+              let nextLineBaseline = lineBackground(at: 7, in: view) else {
+            failures.append("Could not sample the source editor background")
+            return
+        }
+
+        state.navigationRequest = NativeTextNavigationRequest(line: 2, highlightsLine: true)
+        await settle()
+        check(view.selectedRange() == NSRange(location: 6, length: 0), "History jump did not locate the blank line", into: &failures)
+        check(lineBackground(at: 6, in: view).map { $0 != baseline } == true, "Target line did not show a background highlight", into: &failures)
+        check(lineBackground(at: 7, in: view) == nextLineBaseline, "History jump highlighted an adjacent line", into: &failures)
+
+        try? await Task.sleep(for: .milliseconds(1500))
+        check(lineBackground(at: 6, in: view).map { $0 != baseline } == true, "Target highlight faded before there was enough time to locate the line", into: &failures)
+
+        state.navigationRequest = NativeTextNavigationRequest(line: 2, highlightsLine: true)
+        await settle()
+        try? await Task.sleep(for: .milliseconds(1500))
+        check(lineBackground(at: 6, in: view).map { $0 != baseline } == true, "First highlight's timer cleared the repeated jump", into: &failures)
+
+        try? await Task.sleep(for: .milliseconds(1600))
+        check(lineBackground(at: 6, in: view) == baseline, "History highlight did not clear", into: &failures)
+        check(view.string == state.text, "History highlight modified the source", into: &failures)
+    }
+
+    private static func lineBackground(at offset: Int, in view: NSTextView) -> NSColor? {
+        guard let layout = view.layoutManager else { return nil }
+        layout.ensureLayout(forCharacterRange: NSRange(location: offset, length: 1))
+        let glyph = layout.glyphIndexForCharacter(at: offset)
+        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let rect = NSRect(x: view.textContainerOrigin.x - 6, y: floor(view.textContainerOrigin.y + line.midY),
+                          width: 2, height: 2)
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: rect) else { return nil }
+        view.cacheDisplay(in: rect, to: bitmap)
+        return bitmap.colorAt(x: 0, y: 0)
+    }
+
     private static func sendUndoRedo(redo: Bool, window: NSWindow) -> Bool {
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
                 modifierFlags: redo ? [.command, .shift] : [.command], timestamp: 0,

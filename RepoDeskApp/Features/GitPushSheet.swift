@@ -189,9 +189,10 @@ struct GitPushSheet: View {
                 HStack(spacing: 5) {
                     Image(systemName: preparation.createsRemoteBranch ? "plus.circle" : "link")
                     Text(
-                        preparation.createsRemoteBranch
-                            ? "Push 时创建远程 Branch，并设置为当前本地 Branch 的 upstream。"
-                            : "Push 到已有远程 Branch。"
+                        (preparation.createsRemoteBranch ? "Push 时创建远程 Branch，" : "Push 到已有远程 Branch，")
+                            + (preparation.setsUpstream
+                                ? "并设置为当前本地 Branch 的 upstream。"
+                                : "保留当前本地 Branch 已有的 upstream。")
                     )
                 }
                 .font(.caption)
@@ -238,6 +239,12 @@ struct GitPushSheet: View {
                 "创建远程 Branch",
                 systemImage: "arrow.triangle.branch",
                 description: Text("当前提交对象已存在于远程仓库；Push 将创建新的远程 Branch 引用。")
+            )
+        } else if let preparation, preparation.setsUpstream, !isLoadingPreparation {
+            ContentUnavailableView(
+                "建立 upstream 关联",
+                systemImage: "link",
+                description: Text("本地 Branch 与目标远程 Branch 已同步；Push 将建立 upstream 关联。")
             )
         } else if preparation != nil, !isLoadingPreparation {
             ContentUnavailableView(

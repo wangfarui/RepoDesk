@@ -23,6 +23,7 @@ struct GitRemoteOperationContext: Equatable, Sendable {
     let pushRemote: String?
     let pushTargetBranch: String?
     let pushSetsUpstream: Bool
+    let pushCreatesRemoteBranch: Bool
     let startedAt: Date
 
     init(
@@ -38,6 +39,7 @@ struct GitRemoteOperationContext: Equatable, Sendable {
         pushRemote: String? = nil,
         pushTargetBranch: String? = nil,
         pushSetsUpstream: Bool = false,
+        pushCreatesRemoteBranch: Bool = false,
         startedAt: Date = .now
     ) {
         self.id = id
@@ -52,6 +54,7 @@ struct GitRemoteOperationContext: Equatable, Sendable {
         self.pushRemote = pushRemote
         self.pushTargetBranch = pushTargetBranch
         self.pushSetsUpstream = pushSetsUpstream
+        self.pushCreatesRemoteBranch = pushCreatesRemoteBranch
         self.startedAt = startedAt
     }
 }
