@@ -1820,7 +1820,8 @@ struct SourceDocumentView: View {
                         shortcuts: shortcuts,
                         foldsJavaImports: fileExtension == "java",
                         importsExpanded: importsExpanded,
-                        usesAsyncSourceStyling: true
+                        usesAsyncSourceStyling: true,
+                        usesPredominantAxisScrolling: true
                     )
 
                     if let presentation = javaNavigationLoadingPresentation {

@@ -654,6 +654,7 @@ struct NativeCodeEditor: NSViewRepresentable {
     var foldsJavaImports = false
     var importsExpanded: Binding<Bool>? = nil
     var usesAsyncSourceStyling = false
+    var usesPredominantAxisScrolling = false
 
     @MainActor
     static func focusedSelection(in window: NSWindow, contentIdentity: String) -> NSRange? {
@@ -695,7 +696,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.horizontalScrollElasticity = .automatic
-        scrollView.usesPredominantAxisScrolling = false
+        scrollView.usesPredominantAxisScrolling = usesPredominantAxisScrolling
 
         let textView = NativeCodeTextView(frame: scrollView.contentView.bounds)
         textView.delegate = context.coordinator
@@ -773,6 +774,9 @@ struct NativeCodeEditor: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NativeCodeTextView else { return }
+        if scrollView.usesPredominantAxisScrolling != usesPredominantAxisScrolling {
+            scrollView.usesPredominantAxisScrolling = usesPredominantAxisScrolling
+        }
         guard isSectionActive else {
             textView.clearNavigationHighlight()
             context.coordinator.cancelVisibleLineReport()
