@@ -30,9 +30,10 @@ enum VerifyIdeaMergeInteraction {
     static func verifyLargeFile() async throws {
         let prefix = (0..<2_250).map { "    // Document context \($0) 每行都可以正常滚动和编辑\n" }.joined()
         let suffix = (0..<4_250).map { "    // Unchanged trailing context \($0)\n" }.joined()
+        let copiedCode = "    /** 部门路径 */\n\n    @PropType(KEYWORD)\n    private String creatorWeworkDeptPath;"
         let base = "class Orders {\n" + prefix + "    String order = \"base\";\n" + suffix + "}\n"
         let ours = base.replacingOccurrences(of: "\"base\"", with: "\"local\"")
-        let theirs = base.replacingOccurrences(of: "\"base\"", with: "\"incoming\"")
+        let theirs = base.replacingOccurrences(of: "\"base\";", with: "\"incoming\";\n" + copiedCode)
         let document = GitThreeWayMergeDocument(base: base, ours: ours, theirs: theirs, automaticallyApply: false)
         guard let conflict = document.changes.first(where: \.isConflict) else {
             throw MergeInteractionFailure(message: "Large document fixture did not produce a conflict")
@@ -56,6 +57,71 @@ enum VerifyIdeaMergeInteraction {
         let text = coordinator.texts[1]
         let state = coordinator.parent.state
         let range = NSRange(location: conflict.resultRange.start + 4, length: 1)
+        let source = base as NSString
+        let selectedLines = source.lineRange(for: conflict.resultRange.nsRange)
+        let firstLine = source.lineRange(for: NSRange(location: selectedLines.location, length: 0))
+        let secondLine = source.lineRange(for: NSRange(location: NSMaxRange(firstLine), length: 0))
+        let resultScroll = coordinator.scrolls[1]
+        resultScroll.contentView.scroll(to: NSPoint(x: 0, y: text.laidOutY(firstLine.location) - 3 * text.rowHeight))
+        resultScroll.reflectScrolledClipView(resultScroll.contentView)
+        render()
+
+        let right = coordinator.texts[2]
+        let copiedRange = (theirs as NSString).range(of: copiedCode)
+        right.setSelectedRange(NSRange(location: copiedRange.location, length: copiedRange.length - 1))
+        let partialTypes = right.writablePasteboardTypes
+        right.setSelectedRange(copiedRange)
+        try require(right.writablePasteboardTypes.count == partialTypes.count + 1,
+                    "The clipboard did not distinguish complete source lines from selected characters")
+        let firstLineY = text.laidOutY(firstLine.location)
+        text.setSelectedRange(NSRange(location: firstLine.location + 4, length: 0))
+        text.pasteWholeLines(copiedCode)
+        let inserted = copiedCode + "\n"
+        let expected = source.replacingCharacters(in: NSRange(location: firstLine.location, length: 0), with: inserted)
+        try require(text.string == expected && state.document.result == expected,
+                    "Pasting complete lines changed a blank line or joined or replaced existing code")
+        let movedLine = firstLine.location + inserted.utf16.count
+        try require(text.hasLaidOut(movedLine) && abs(text.laidOutY(movedLine) - firstLineY - 4 * text.rowHeight) < 1,
+                    "The original line did not move down immediately after pasting")
+        state.undoManager.undo()
+        settle(host.view)
+        try require(state.document == document, "Undo did not restore the result after pasting")
+
+        let targetSelection = NSRange(location: firstLine.location + 4, length: 6)
+        text.setSelectedRange(targetSelection)
+        text.pasteWholeLines(copiedCode)
+        let replaced = source.replacingCharacters(in: targetSelection, with: copiedCode)
+        try require(text.string == replaced && state.document.result == replaced, "Paste changed text outside the selection")
+        state.undoManager.undo()
+        settle(host.view)
+
+        let nextLineY = text.laidOutY(secondLine.location)
+        let caret = NSRange(location: firstLine.location, length: 0)
+        text.setSelectedRange(caret)
+        text.insertNewline(nil)
+        let expectedNewline = source.replacingCharacters(in: caret, with: "\n")
+        try require(text.string == expectedNewline && state.document.result == expectedNewline,
+                    "Adding a blank line changed existing code")
+        try require(text.hasLaidOut(secondLine.location + 1)
+                    && abs(text.laidOutY(secondLine.location + 1) - nextLineY - text.rowHeight) < 1,
+                    "The following line did not move down immediately after Return")
+        state.undoManager.undo()
+        settle(host.view)
+
+        let selection = NSRange(location: firstLine.location + 7, length: NSMaxRange(secondLine) - firstLine.location - 7)
+        text.setSelectedRange(selection)
+        text.insertTab(nil)
+        let indented = NSMutableString(string: base)
+        indented.insert("    ", at: secondLine.location)
+        indented.insert("    ", at: firstLine.location)
+        try require(text.string == indented as String && state.document.result == indented as String,
+                    "Tab replaced selected code or indented the line after the selection")
+        try require(text.selectedRange() == NSRange(location: selection.location + 4, length: selection.length + 4),
+                    "Tab lost the selection for repeated indentation")
+        state.undoManager.undo()
+        settle(host.view)
+        try require(text.string == base && state.document == document, "Undo did not restore the result after indenting")
+
         var inputTimes: [Double] = []
         for index in 0..<12 {
             let value = index.isMultiple(of: 2) ? "x" : "y"
@@ -100,7 +166,7 @@ enum VerifyIdeaMergeInteraction {
         settle(host.view)
         try require(text.textContainer?.containerSize.width != wrapWidth, "Wrapping did not catch up after resizing")
         try require(abs(coordinator.viewportLines(1).lowerBound - anchor) <= 2, "Wrapped resizing lost the visible line")
-        print("Large merge interaction passed (6,500 lines, native edits, acceptance, undo, IME and deferred soft wrap)")
+        print("Large merge interaction passed (6,500 lines, whole-line paste, immediate layout, selection indent, acceptance, undo, IME and deferred soft wrap)")
     }
 
     static func main() async throws {

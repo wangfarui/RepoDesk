@@ -117,6 +117,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
                 let text = MergeCodeTextView(frame: .zero)
                 text.isRichText = false; text.importsGraphics = false
                 text.isEditable = pane == 1; text.isSelectable = true
+                text.smartInsertDeleteEnabled = false
                 text.isAutomaticQuoteSubstitutionEnabled = false; text.isAutomaticDashSubstitutionEnabled = false
                 text.isAutomaticTextReplacementEnabled = false; text.isAutomaticSpellingCorrectionEnabled = false
                 text.isContinuousSpellCheckingEnabled = false; text.allowsUndo = false
@@ -189,6 +190,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
             let syntaxChanged = syntaxEnabled != settings.syntaxHighlighting
             let rowHeight = ceil(parent.fontSize * 1.5)
             let attributes = Self.textAttributes(fontSize: parent.fontSize, rowHeight: rowHeight)
+            var refreshResultRows = false
             if offsets.isEmpty { offsets = Array(repeating: [0], count: 3) }
             for pane in texts.indices {
                 let text = texts[pane]
@@ -208,7 +210,15 @@ struct GitMergeTextPanes: NSViewRepresentable {
                         let nativeEdit = pane == 1 ? resultEdit : nil
                         let edit = nativeEdit ?? text.replaceText(with: source, attributes: attributes, isInitial: previousStrings == nil)
                         let previous = previousStrings?[pane]
-                        offsets[pane] = Self.updatedOffsets(offsets[pane], previous: previous, current: source, edit: edit)
+                        if let previous, let edit,
+                           (previous as NSString).rangeOfCharacter(from: .newlines, range: edit.original).location == NSNotFound,
+                           (source as NSString).rangeOfCharacter(from: .newlines, range: edit.replacement).location == NSNotFound {
+                            offsets[pane] = Self.shiftedOffsets(offsets[pane], edit: edit)
+                            if pane == 1 { refreshResultRows = settings.softWrap }
+                        } else {
+                            offsets[pane] = SourceLineIndex(text: source).lineStartOffsets
+                            if pane == 1 { refreshResultRows = previous != nil }
+                        }
                         text.updateLineMetrics(offsets[pane], length: (source as NSString).length)
                     }
                     if fontChanged || collapseChanged || (parent.collapsed && (changesChanged || sourceChanged)) {
@@ -253,6 +263,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
                     }
                 }
             }
+            if refreshResultRows { texts[1].refreshVisibleRows() }
             redrawDecorations()
         }
         func layout(refreshDecorations: Bool = true) {
@@ -300,12 +311,7 @@ struct GitMergeTextPanes: NSViewRepresentable {
             updating = previous
             redrawDecorations()
         }
-        private static func updatedOffsets(_ offsets: [Int], previous: String?, current: String, edit: GitMergeResultEdit?) -> [Int] {
-            guard let previous, let edit,
-                  (previous as NSString).rangeOfCharacter(from: .newlines, range: edit.original).location == NSNotFound,
-                  (current as NSString).rangeOfCharacter(from: .newlines, range: edit.replacement).location == NSNotFound else {
-                return SourceLineIndex(text: current).lineStartOffsets
-            }
+        private static func shiftedOffsets(_ offsets: [Int], edit: GitMergeResultEdit) -> [Int] {
             let delta = edit.replacement.length - edit.original.length
             guard delta != 0 else { return offsets }
             var updated = offsets
@@ -888,6 +894,8 @@ struct MergeTemporaryHighlight {
 }
 
 @MainActor final class MergeCodeTextView: NSTextView {
+    private static let wholeLinesType = NSPasteboard.PasteboardType("com.repodesk.merge.whole-lines")
+    private static let indentationWidth = 4
     var mergeUndoManager: UndoManager?
     var compositionEnded: (() -> Void)?
     var contextMenu: ((NSEvent) -> NSMenu?)?
@@ -919,6 +927,102 @@ struct MergeTemporaryHighlight {
         let composing = hasMarkedText(); super.insertText(insertString, replacementRange: replacementRange)
         if composing { DispatchQueue.main.async { [weak self] in self?.compositionEnded?() } }
     }
+
+    override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        let types = super.writablePasteboardTypes
+        let selection = selectedRange()
+        guard mergePane != 1, selection.length > 0 else { return types }
+        let source = string as NSString
+        let firstLine = source.lineRange(for: NSRange(location: selection.location, length: 0))
+        let selectionEnd = NSMaxRange(selection)
+        var lastLineEnd = 0
+        var lastContentEnd = 0
+        source.getLineStart(nil, end: &lastLineEnd, contentsEnd: &lastContentEnd,
+                            for: NSRange(location: selectionEnd - 1, length: 0))
+        guard selection.location == firstLine.location,
+              selectionEnd == lastLineEnd || selectionEnd == lastContentEnd else { return types }
+        return types + [Self.wholeLinesType]
+    }
+
+    override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        if type == Self.wholeLinesType { return pasteboard.setString("1", forType: type) }
+        return super.writeSelection(to: pasteboard, type: type)
+    }
+
+    override func readSelection(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard mergePane == 1, isEditable, type == .string,
+              pasteboard.string(forType: Self.wholeLinesType) == "1",
+              let code = pasteboard.string(forType: .string), !code.isEmpty else {
+            return super.readSelection(from: pasteboard, type: type)
+        }
+        pasteWholeLines(code)
+        return true
+    }
+
+    func pasteWholeLines(_ code: String) {
+        let selection = selectedRange()
+        guard selection.length == 0 else { insertText(code, replacementRange: selection); return }
+        let source = string as NSString
+        var lineStart = 0
+        var lineEnd = 0
+        var contentEnd = 0
+        source.getLineStart(&lineStart, end: &lineEnd, contentsEnd: &contentEnd, for: selection)
+        let prefix = NSRange(location: lineStart, length: selection.location - lineStart)
+        guard source.rangeOfCharacter(from: .whitespaces.inverted, range: prefix).location == NSNotFound else {
+            insertText(code, replacementRange: selection)
+            return
+        }
+        var insertion = code
+        // The clipboard may end at the last code character. Keep the
+        // destination line, including any indentation, on its own row.
+        if lineStart < source.length, code.last?.isNewline != true {
+            if lineEnd == contentEnd, lineStart > 0 {
+                source.getLineStart(nil, end: &lineEnd, contentsEnd: &contentEnd,
+                                    for: NSRange(location: lineStart - 1, length: 0))
+            }
+            insertion += lineEnd > contentEnd
+                ? source.substring(with: NSRange(location: contentEnd, length: lineEnd - contentEnd)) : "\n"
+        }
+        insertText(insertion, replacementRange: NSRange(location: lineStart, length: 0))
+    }
+
+    override func insertTab(_ sender: Any?) {
+        let selection = selectedRange()
+        guard mergePane == 1, isEditable, !hasMarkedText(), selection.length > 0 else {
+            super.insertTab(sender)
+            return
+        }
+        let source = string as NSString
+        let selectionEnd = NSMaxRange(selection)
+        let start = source.lineRange(for: NSRange(location: selection.location, length: 0)).location
+        let indentation = String(repeating: " ", count: Self.indentationWidth)
+        var pieces: [String] = []
+        var offset = start
+        while offset < selectionEnd {
+            let line = source.lineRange(for: NSRange(location: offset, length: 0))
+            let end = min(selectionEnd, NSMaxRange(line))
+            pieces.append(indentation + source.substring(with: NSRange(location: offset, length: end - offset)))
+            offset = end
+        }
+        let replacementRange = NSRange(location: start, length: selectionEnd - start)
+        let replacement = pieces.joined()
+        guard shouldChangeText(in: replacementRange, replacementString: replacement), let storage = textStorage else { return }
+        storage.replaceCharacters(in: replacementRange, with: replacement)
+        didChangeText()
+        setSelectedRange(NSRange(location: selection.location + Self.indentationWidth,
+                                 length: selection.length + Self.indentationWidth * (pieces.count - 1)))
+    }
+
+    func refreshVisibleRows() {
+        let viewport = visibleRect
+        guard !viewport.isEmpty, let layout = layoutManager, let container = textContainer else { return }
+        let origin = textContainerOrigin
+        let containerRect = NSRect(x: 0, y: max(0, viewport.minY - origin.y),
+                                   width: max(1, viewport.maxX - origin.x), height: viewport.height)
+        layout.ensureLayout(forBoundingRect: containerRect, in: container)
+        setNeedsDisplay(viewport)
+    }
+
     func invalidateDocumentSize() { measuredSize = nil }
 
     func replaceText(with source: String, attributes: [NSAttributedString.Key: Any], isInitial: Bool) -> GitMergeResultEdit? {
@@ -1065,7 +1169,8 @@ struct MergeTemporaryHighlight {
                 let glyph = layout.glyphRange(forCharacterRange: NSRange(location: offset, length: 0), actualCharacterRange: nil).location
                 if glyph < layout.numberOfGlyphs {
                     let row = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-                    if spaces >= 4 { for indent in stride(from: 4, through: spaces, by: 4) {
+                    let width = Self.indentationWidth
+                    if spaces >= width { for indent in stride(from: width, through: spaces, by: width) {
                         let x = textContainerInset.width + CGFloat(indent) * advance
                         let path = NSBezierPath(); path.lineWidth = 0.5; path.move(to: NSPoint(x: x, y: row.minY + textContainerInset.height)); path.line(to: NSPoint(x: x, y: row.maxY + textContainerInset.height)); path.stroke()
                     } }
