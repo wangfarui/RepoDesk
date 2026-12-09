@@ -1126,7 +1126,7 @@ struct GitDiffView: View {
         .background(line.background)
         .contentShape(.rect)
         .onTapGesture {
-            if let newNumber = line.newNumber { selectedNewLine = newNumber }
+            selectedNewLine = line.sourceLine
         }
     }
 
@@ -1150,7 +1150,7 @@ struct GitDiffView: View {
         .background(line?.background ?? Color.clear)
         .contentShape(.rect)
         .onTapGesture {
-            if let newNumber = line?.newNumber { selectedNewLine = newNumber }
+            if let line { selectedNewLine = line.sourceLine }
         }
     }
 
@@ -1256,7 +1256,7 @@ struct GitDiffView: View {
         )
     }
 
-    private static func makeUnifiedSelectableText(
+    static func makeUnifiedSelectableText(
         diff: GitFileDiff,
         renderModel: GitDiffRenderModel,
         expandedGapIDs: Set<String>,
@@ -1270,7 +1270,7 @@ struct GitDiffView: View {
                 return [GitDiffSelectableTextRow(
                     text: line.text,
                     height: lineHeight,
-                    selectedLine: line.newNumber
+                    selectedLine: line.sourceLine
                 )]
             case .gap(let gap):
                 guard expandedGapIDs.contains(gap.id) else {
@@ -1285,14 +1285,14 @@ struct GitDiffView: View {
                     return GitDiffSelectableTextRow(
                         text: line.text,
                         height: lineHeight,
-                        selectedLine: line.newNumber
+                        selectedLine: line.sourceLine
                     )
                 }
             }
         }, fontSize: fontSize)
     }
 
-    private static func makeSideSelectableText(
+    static func makeSideSelectableText(
         _ side: GitBlameSide,
         diff: GitFileDiff,
         renderModel: GitDiffRenderModel,
@@ -1316,7 +1316,7 @@ struct GitDiffView: View {
                     return GitDiffSelectableTextRow(
                         text: line.text,
                         height: lineHeight,
-                        selectedLine: line.newNumber
+                        selectedLine: line.sourceLine
                     )
                 }
             }
@@ -1324,7 +1324,7 @@ struct GitDiffView: View {
             return [GitDiffSelectableTextRow(
                 text: line?.text ?? "",
                 height: lineHeight,
-                selectedLine: line?.newNumber
+                selectedLine: line?.sourceLine
             )]
             },
             fontSize: fontSize,
@@ -1905,7 +1905,10 @@ struct GitDiffView: View {
         let text = diff.newLines.indices.contains(newNumber - 1)
             ? diff.newLines[newNumber - 1]
             : (diff.oldLines.indices.contains(oldNumber - 1) ? diff.oldLines[oldNumber - 1] : "")
-        return DiffLine(oldNumber: oldNumber, newNumber: newNumber, text: text, kind: .context)
+        return DiffLine(
+            oldNumber: oldNumber, newNumber: newNumber, sourceLine: newNumber,
+            text: text, kind: .context
+        )
     }
 }
 
@@ -1943,15 +1946,14 @@ struct GitDiffRenderModel {
                 computedUnifiedRows.append(.gap(gap))
                 computedSideRows.append(SideRow(gap: gap))
             }
-            let lines = Self.hunkLines(hunk)
+            let lines = Self.hunkLines(hunk, newLineCount: diff.newLineCount)
             let hunkUnifiedRows = lines.map(UnifiedRow.line)
             let hunkSideRows = Self.pairedLines(lines)
             computedUnifiedRows.append(contentsOf: hunkUnifiedRows)
             computedSideRows.append(contentsOf: hunkSideRows)
             computedNavigationTargets.append(contentsOf: Self.navigationTargets(
                 lines: lines,
-                sideRows: hunkSideRows,
-                fallbackNewLine: max(hunk.newStart, 1)
+                sideRows: hunkSideRows
             ))
             previousOldEnd = hunk.oldStart + hunk.oldCount
             previousNewEnd = hunk.newStart + hunk.newCount
@@ -1972,9 +1974,10 @@ struct GitDiffRenderModel {
         navigationTargets = computedNavigationTargets
     }
 
-    private static func hunkLines(_ hunk: GitDiffHunk) -> [DiffLine] {
+    private static func hunkLines(_ hunk: GitDiffHunk, newLineCount: Int) -> [DiffLine] {
         var oldNumber = hunk.oldStart
-        var newNumber = hunk.newStart
+        // An empty new range points just before the deletion's position in the current file.
+        var newNumber = hunk.newStart + (hunk.newCount == 0 ? 1 : 0)
         return hunk.lines.map { patchLine in
             let line: DiffLine
             switch patchLine.kind {
@@ -1982,6 +1985,7 @@ struct GitDiffRenderModel {
                 line = DiffLine(
                     oldNumber: oldNumber,
                     newNumber: newNumber,
+                    sourceLine: newNumber,
                     text: patchLine.text,
                     kind: .context
                 )
@@ -1991,6 +1995,7 @@ struct GitDiffRenderModel {
                 line = DiffLine(
                     oldNumber: oldNumber,
                     newNumber: nil,
+                    sourceLine: max(1, min(newNumber, newLineCount)),
                     text: patchLine.text,
                     kind: .deletion
                 )
@@ -1999,6 +2004,7 @@ struct GitDiffRenderModel {
                 line = DiffLine(
                     oldNumber: nil,
                     newNumber: newNumber,
+                    sourceLine: newNumber,
                     text: patchLine.text,
                     kind: .addition
                 )
@@ -2038,8 +2044,7 @@ struct GitDiffRenderModel {
 
     private static func navigationTargets(
         lines: [DiffLine],
-        sideRows: [SideRow],
-        fallbackNewLine: Int
+        sideRows: [SideRow]
     ) -> [GitDiffNavigationTarget] {
         var sideRowIDByLineID: [String: String] = [:]
         sideRowIDByLineID.reserveCapacity(lines.count)
@@ -2061,15 +2066,11 @@ struct GitDiffRenderModel {
                   let sideRowID = sideRowIDByLineID[targetLine.id] else {
                 continue
             }
-            let newLine = changeLines.lazy.compactMap(\.newNumber).first
-                ?? lines[index...].lazy.compactMap(\.newNumber).first
-                ?? lines[..<changeStart].lazy.compactMap(\.newNumber).last
-                ?? fallbackNewLine
             targets.append(
                 GitDiffNavigationTarget(
                     unifiedRowID: targetLine.id,
                     sideRowID: sideRowID,
-                    newLine: newLine
+                    newLine: targetLine.sourceLine
                 )
             )
         }
@@ -2087,6 +2088,7 @@ fileprivate struct DiffGap: Identifiable {
 fileprivate struct DiffLine: Identifiable {
     let oldNumber: Int?
     let newNumber: Int?
+    let sourceLine: Int
     let text: String
     let kind: GitPatchLineKind
 

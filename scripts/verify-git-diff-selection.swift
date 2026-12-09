@@ -55,6 +55,7 @@ struct GitDiffSelectionVerification {
         )
 
         verifySearchSelectionAcrossExpandedContext()
+        verifyDeletedLineSourceNavigation()
 
         let textView = GitDiffSelectableTextViewSurface(frame: NSRect(
             x: 0,
@@ -72,6 +73,66 @@ struct GitDiffSelectionVerification {
         )
 
         print("Git diff multi-line selection verification passed")
+    }
+
+    @MainActor
+    private static func verifyDeletedLineSourceNavigation() {
+        let context = GitPatchLineKind.context
+        let deletion = GitPatchLineKind.deletion
+        let addition = GitPatchLineKind.addition
+        let cases: [(String, [String], [String], [(GitPatchLineKind, String)], Int, Int, [Int])] = [
+            ("middle deletion", ["before", "removed", "after"], ["before", "after"],
+             [(context, "before"), (deletion, "removed"), (context, "after")], 1, 1, [2]),
+            ("consecutive deletions", ["before", "first", "second", "after"], ["before", "after"],
+             [(context, "before"), (deletion, "first"), (deletion, "second"), (context, "after")],
+             1, 1, [2, 2]),
+            ("start deletion", ["removed", "after"], ["after"],
+             [(deletion, "removed"), (context, "after")], 1, 1, [1]),
+            ("end deletion", ["before", "first", "second"], ["before"],
+             [(context, "before"), (deletion, "first"), (deletion, "second")], 1, 1, [1, 1]),
+            ("empty current file", ["removed"], [], [(deletion, "removed")], 1, 0, [1]),
+            ("replacement", ["before", "old", "after"], ["before", "new", "after"],
+             [(context, "before"), (deletion, "old"), (addition, "new"), (context, "after")],
+             1, 1, [2]),
+            ("deletion without context", ["before", "removed", "after"], ["before", "after"],
+             [(deletion, "removed")], 2, 1, [2]),
+            ("deletion after earlier additions", ["before", "removed", "after"],
+             ["first", "second", "before", "after"],
+             [(addition, "first"), (addition, "second"), (context, "before"),
+              (deletion, "removed"), (context, "after")], 1, 1, [4])
+        ]
+        for (name, oldLines, newLines, lines, oldStart, newStart, expected) in cases {
+            let diff = GitFileDiff(
+                path: "example.swift", originalPath: nil, oldLabel: "HEAD", newLabel: "Working Tree",
+                oldLines: oldLines, newLines: newLines,
+                hunks: [GitDiffHunk(
+                    oldStart: oldStart, oldCount: lines.filter { $0.0 != .addition }.count,
+                    newStart: newStart, newCount: lines.filter { $0.0 != .deletion }.count,
+                    lines: lines.map { GitPatchLine(kind: $0.0, text: $0.1) }
+                )], isBinary: false
+            )
+            let renderModel = GitDiffRenderModel(diff: diff)
+            let unified = GitDiffView.makeUnifiedSelectableText(
+                diff: diff, renderModel: renderModel, expandedGapIDs: renderModel.gapIDs,
+                fontSize: 13, lineHeight: 22, gapHeight: 25
+            )
+            let old = GitDiffView.makeSideSelectableText(
+                .old, diff: diff, renderModel: renderModel, expandedGapIDs: renderModel.gapIDs,
+                fontSize: 13, lineHeight: 22, gapHeight: 25
+            )
+            for (pane, model) in [("unified", unified), ("old", old)] {
+                let deletedRows = model.rows.enumerated().filter { _, row in
+                    lines.contains { $0.0 == .deletion && $0.1 == row.text }
+                }
+                require(deletedRows.map { $0.element.selectedLine } == expected.map(Optional.some),
+                        "\(name): \(pane) deleted rows did not select the current deletion location.")
+                for (index, _) in deletedRows {
+                    require(model.row(atVerticalOffset: CGFloat(index) * 22 + 1)?.selectedLine != nil,
+                            "\(name): clicking a deleted row left the previous source target selected.")
+                }
+            }
+        }
+        print("Deleted diff line source navigation verification passed (8 scenarios, unified and side-by-side)")
     }
 
     private static func verifySearchSelectionAcrossExpandedContext() {
