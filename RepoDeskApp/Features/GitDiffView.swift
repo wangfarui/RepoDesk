@@ -163,6 +163,85 @@ struct GitDiffSelectableTextModel: Equatable {
     }
 }
 
+struct GitDiffSearchDocument {
+    let text: String
+    private let lineStarts: [Int]
+    private let lineLengths: [Int]
+
+    init(lines: [String]) {
+        text = lines.joined(separator: "\n")
+        lineLengths = lines.map { $0.utf16.count }
+        var offset = 0
+        lineStarts = lineLengths.map { length in
+            defer { offset += length + 1 }
+            return offset
+        }
+    }
+
+    func projectedSelection(
+        _ selection: NSRange,
+        from model: GitDiffSelectableTextModel,
+        gapLineCounts: [String: Int]
+    ) -> NSRange? {
+        guard selection.location != NSNotFound, selection.length > 0,
+              let start = projectedOffset(selection.location, from: model, gapLineCounts: gapLineCounts),
+              let end = projectedOffset(NSMaxRange(selection), from: model, gapLineCounts: gapLineCounts),
+              end > start else { return nil }
+        let range = NSRange(location: start, length: end - start)
+        guard let textRange = Range(range, in: text),
+              text[textRange] == model.copiedText(in: selection) else { return nil }
+        return range
+    }
+
+    private func projectedOffset(
+        _ offset: Int,
+        from model: GitDiffSelectableTextModel,
+        gapLineCounts: [String: Int]
+    ) -> Int? {
+        var storageStart = 0
+        var expandedRow = 0
+        for row in model.rows {
+            let length = row.text.utf16.count
+            let storageLength = max(1, length)
+            if offset <= storageStart + storageLength {
+                guard row.gapID == nil, lineStarts.indices.contains(expandedRow) else { return nil }
+                return lineStarts[expandedRow] + min(length, offset - storageStart)
+            }
+            storageStart += storageLength + 1
+            expandedRow += row.gapID.flatMap { gapLineCounts[$0] } ?? 1
+        }
+        return nil
+    }
+
+    func lineIndex(at offset: Int) -> Int {
+        var lower = 0
+        var upper = lineStarts.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if lineStarts[middle] <= offset {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        return max(0, lower - 1)
+    }
+
+    func highlights(for range: NSRange, startingAt firstLine: Int) -> [(line: Int, range: NSRange)] {
+        let lastLine = lineIndex(at: NSMaxRange(range) - 1)
+        return (firstLine...lastLine).compactMap { line in
+            let lineRange = lineRange(at: line)
+            let overlap = NSIntersectionRange(range, lineRange)
+            guard overlap.length > 0 else { return nil }
+            return (line, NSRange(location: overlap.location - lineRange.location, length: overlap.length))
+        }
+    }
+
+    func lineRange(at line: Int) -> NSRange {
+        NSRange(location: lineStarts[line], length: lineLengths[line])
+    }
+}
+
 struct GitDiffSelectableTextContextAction: Equatable {
     let title: String
     let isOn: Bool
@@ -177,6 +256,7 @@ struct GitDiffSelectableTextView: NSViewRepresentable {
     var onActivateGap: ((String) -> Void)? = nil
     var performContextAction: (() -> Void)? = nil
     var contentSearch: ContentSearchPresentation? = nil
+    var findSource: GitDiffFindSource? = nil
 
     func makeNSView(context: Context) -> GitDiffSelectableTextViewSurface {
         let textView = GitDiffSelectableTextViewSurface(frame: .zero)
@@ -195,6 +275,7 @@ struct GitDiffSelectableTextView: NSViewRepresentable {
         textView.onActivateGap = onActivateGap
         textView.contextAction = contextAction
         textView.performContextAction = performContextAction
+        textView.findSource = findSource
         textView.apply(model, contentSearch: contentSearch)
     }
 }
@@ -206,6 +287,7 @@ final class GitDiffSelectableTextViewSurface: NSTextView {
     var onSelectLine: ((Int) -> Void)?
     var onActivateGap: ((String) -> Void)?
     var performContextAction: (() -> Void)?
+    var findSource: GitDiffFindSource?
 
     override var isFlipped: Bool { true }
 
@@ -435,15 +517,38 @@ final class GitDiffSelectableTextViewSurface: NSTextView {
     private static let emptyLineMarker = GitDiffSelectableTextModel.emptyLineMarker
 }
 
-private enum GitDiffContentSearchPane: Equatable {
+enum GitDiffContentSearchPane: Hashable {
     case unified
     case old
     case new
 }
 
+struct GitDiffFindSource {
+    let owner: UUID
+    let pane: GitDiffContentSearchPane
+}
+
 private struct GitDiffContentSearchMatch {
     let pane: GitDiffContentSearchPane
-    let match: ContentSearchMatch
+    let range: NSRange
+    let line: Int
+}
+
+private struct GitDiffContentSearchHighlight {
+    let matchIndex: Int
+    let range: NSRange
+}
+
+private struct GitDiffContentSearchRequest: Equatable {
+    let query: String
+    let options: ContentSearchOptions
+    let presentation: GitDiffPresentation
+}
+
+private struct GitDiffContentSearchResults {
+    let request: GitDiffContentSearchRequest
+    let matches: [GitDiffContentSearchMatch]
+    let highlights: [GitDiffContentSearchPane: [Int: [GitDiffContentSearchHighlight]]]
 }
 
 @MainActor
@@ -477,7 +582,10 @@ struct GitDiffView: View {
     @State private var viewportAnchorRequestID: UUID?
     @State private var selectableTextModels: GitDiffSelectableTextModels
     @State private var contentFindState = ContentFindState()
-    @State private var searchExpandedGapIDsSnapshot: Set<String>?
+    @State private var findOwner = UUID()
+    @State private var searchSelectionPane: GitDiffContentSearchPane?
+    @State private var searchDocuments: [GitDiffContentSearchPane: GitDiffSearchDocument] = [:]
+    @State private var searchResults: GitDiffContentSearchResults?
 
     init(
         diff: GitFileDiff,
@@ -521,7 +629,10 @@ struct GitDiffView: View {
         let resolvedExpandedGapIDs = (expandedGapIDs?.wrappedValue ?? [])
             .intersection(resolvedRenderModel.gapIDs)
         _expandedGapIDs = State(initialValue: resolvedExpandedGapIDs)
-        let shouldBuildSelectableText = Self.shouldBuildSelectableText(for: resolvedRenderModel)
+        let shouldBuildSelectableText = Self.shouldBuildSelectableText(
+            for: resolvedRenderModel,
+            expandedGapIDs: resolvedExpandedGapIDs
+        )
         _selectableTextModels = State(initialValue: shouldBuildSelectableText
             ? Self.makeSelectableTextModels(
                 diff: diff,
@@ -541,7 +652,7 @@ struct GitDiffView: View {
                 Divider()
                 ContentFindBar(
                     state: $contentFindState,
-                    matchCount: contentSearchMatches.count,
+                    matchCount: currentSearchResults?.matches.count ?? 0,
                     dismiss: dismissContentFind
                 )
             }
@@ -571,14 +682,16 @@ struct GitDiffView: View {
         }
         .background(Color(nsColor: .textBackgroundColor))
         .background(ContentFindCommandListener(
-            requestFind: { _ in presentContentFind() },
+            requestFind: presentContentFind,
             navigateMatch: navigateContentFind
         ))
         .onChange(of: diff) { _, _ in
             replaceExpandedGapIDs([])
-            searchExpandedGapIDsSnapshot = nil
             contentFindState.dismiss()
             contentFindState.resetSelection()
+            searchSelectionPane = nil
+            searchDocuments = [:]
+            searchResults = nil
             selectableTextModels = Self.shouldBuildSelectableText(for: renderModel)
                 ? Self.makeSelectableTextModels(
                     diff: diff,
@@ -598,7 +711,6 @@ struct GitDiffView: View {
             selectedNewLine = firstNewLine
         }
         .onChange(of: currentExpandedGapIDs) { _, _ in
-            guard controlledExpandedGapIDs != nil else { return }
             viewportAnchorRequestID = UUID()
             refreshSelectableText(for: effectivePresentation)
         }
@@ -615,12 +727,7 @@ struct GitDiffView: View {
             }
             scrollToSelectedHunk()
         }
-        .onChange(of: contentFindState.query) { previousQuery, nextQuery in
-            updateGapExpansionForSearch(
-                previousQuery: previousQuery,
-                nextQuery: nextQuery
-            )
-        }
+        .onChange(of: contentSearchRequest) { updateContentSearch() }
     }
 
     private var toolbar: some View {
@@ -702,6 +809,8 @@ struct GitDiffView: View {
 
     private var unifiedView: some View {
         GeometryReader { geometry in
+            let visibleRows = visibleUnifiedRows
+            let firstLine = Int((visibleRows.leadingHeight / lineHeight).rounded())
             let contentWidth = max(
                 GitDiffLayoutMetrics.minimumUnifiedWidth,
                 max(geometry.size.width, renderModel.requiredUnifiedWidth)
@@ -735,25 +844,26 @@ struct GitDiffView: View {
                     GitDiffHorizontalScrollView(
                         identifier: "RepoDesk.UnifiedDiffHorizontalScroll",
                         contentWidth: contentWidth,
-                        contentHeight: horizontalContentHeight
+                        contentHeight: horizontalContentHeight,
+                        reveal: horizontalSearchReveal(for: .unified, leadingInset: 132)
                     ) {
                         ZStack(alignment: .topLeading) {
                             VStack(alignment: .leading, spacing: 0) {
-                                Color.clear.frame(height: visibleUnifiedRows.leadingHeight)
-                                ForEach(visibleUnifiedRows.rows) { row in
+                                Color.clear.frame(height: visibleRows.leadingHeight)
+                                ForEach(Array(visibleRows.rows.enumerated()), id: \.element.id) { offset, row in
                                     switch row.content {
                                     case .gap(let gap):
                                         gapRow(gap)
                                     case .line(let line):
-                                        unifiedLine(line)
+                                        unifiedLine(line, searchLine: firstLine + offset)
                                     }
                                 }
-                                Color.clear.frame(height: visibleUnifiedRows.trailingHeight)
+                                Color.clear.frame(height: visibleRows.trailingHeight)
                             }
                             .frame(width: contentWidth, alignment: .topLeading)
                             .frame(height: horizontalContentHeight, alignment: .topLeading)
 
-                            if usesSelectableTextOverlay(for: .unified) {
+                            if supportsSelectableTextOverlay {
                                 GitDiffSelectableTextView(
                                     model: selectableTextModels.unified,
                                     accessibilityIdentifier: "RepoDesk.UnifiedDiff.SelectableText",
@@ -761,13 +871,15 @@ struct GitDiffView: View {
                                     onActivateGap: { gapID in
                                         setExpandedGapIDs(currentExpandedGapIDs.union([gapID]))
                                     },
-                                    contentSearch: contentSearchPresentation(for: .unified)
+                                    findSource: GitDiffFindSource(owner: findOwner, pane: .unified)
                                 )
                                 .frame(
                                     width: max(1, contentWidth - 132),
                                     height: horizontalContentHeight
                                 )
                                 .offset(x: 132)
+                                .allowsHitTesting(!selectableTextModels.unified.rows.isEmpty)
+                                .accessibilityHidden(selectableTextModels.unified.rows.isEmpty)
                             }
                         }
                         .frame(width: contentWidth, alignment: .topLeading)
@@ -849,7 +961,8 @@ struct GitDiffView: View {
                         identifier: "RepoDesk.SideBySideDiffHorizontalScroll.\(side == .old ? "old" : "new")",
                         contentWidth: codeContentWidth,
                         contentHeight: codeContentHeight,
-                        synchronization: sideHorizontalScrollSynchronization
+                        synchronization: sideHorizontalScrollSynchronization,
+                        reveal: horizontalSearchReveal(for: side == .old ? .old : .new, leadingInset: 63)
                     ) {
                         ZStack(alignment: .topLeading) {
                             sideCodeColumn(
@@ -859,11 +972,10 @@ struct GitDiffView: View {
                             )
                             .contextMenu { blameContextMenu(side) }
 
-                            if usesSelectableTextOverlay(for: side == .old ? .old : .new) {
+                            if supportsSelectableTextOverlay {
+                                let model = side == .old ? selectableTextModels.old : selectableTextModels.new
                                 GitDiffSelectableTextView(
-                                    model: side == .old
-                                        ? selectableTextModels.old
-                                        : selectableTextModels.new,
+                                    model: model,
                                     accessibilityIdentifier: "RepoDesk.SideBySideDiff.\(side == .old ? "Old" : "New").SelectableText",
                                     contextAction: selectableTextContextAction(side),
                                     onSelectLine: { selectedNewLine = $0 },
@@ -877,8 +989,9 @@ struct GitDiffView: View {
                                             toggleNewBlame?()
                                         }
                                     },
-                                    contentSearch: contentSearchPresentation(
-                                        for: side == .old ? .old : .new
+                                    findSource: GitDiffFindSource(
+                                        owner: findOwner,
+                                        pane: side == .old ? .old : .new
                                     )
                                 )
                                 .frame(
@@ -886,6 +999,8 @@ struct GitDiffView: View {
                                     height: codeContentHeight
                                 )
                                 .offset(x: 55)
+                                .allowsHitTesting(!model.rows.isEmpty)
+                                .accessibilityHidden(model.rows.isEmpty)
                             }
                         }
                         .frame(
@@ -911,20 +1026,23 @@ struct GitDiffView: View {
         width: CGFloat,
         height: CGFloat
     ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Color.clear.frame(height: visibleSideRows.leadingHeight)
-            ForEach(visibleSideRows.rows) { row in
+        let visibleRows = visibleSideRows
+        let firstLine = Int((visibleRows.leadingHeight / lineHeight).rounded())
+        return VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: visibleRows.leadingHeight)
+            ForEach(Array(visibleRows.rows.enumerated()), id: \.element.id) { offset, row in
                 if let gap = row.gap {
                     sideGapRow(gap, width: width, side: side)
                 } else {
                     sideCell(
                         side == .old ? row.old : row.new,
                         width: width,
-                        side: side
+                        side: side,
+                        searchLine: firstLine + offset
                     )
                 }
             }
-            Color.clear.frame(height: visibleSideRows.trailingHeight)
+            Color.clear.frame(height: visibleRows.trailingHeight)
         }
         .frame(
             width: width,
@@ -975,14 +1093,14 @@ struct GitDiffView: View {
         }
     }
 
-    private func unifiedLine(_ line: DiffLine) -> some View {
+    private func unifiedLine(_ line: DiffLine, searchLine: Int) -> some View {
         HStack(spacing: 0) {
             lineNumber(line.oldNumber)
             lineNumber(line.newNumber)
             Text(line.prefix)
                 .foregroundStyle(line.foreground)
                 .frame(width: 22)
-            Text(line.text.isEmpty ? " " : line.text)
+            diffText(line.text, pane: .unified, searchLine: searchLine)
                 .font(.system(size: fontSize, design: .monospaced))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
@@ -1000,11 +1118,12 @@ struct GitDiffView: View {
     private func sideCell(
         _ line: DiffLine?,
         width: CGFloat,
-        side: GitBlameSide
+        side: GitBlameSide,
+        searchLine: Int
     ) -> some View {
         HStack(spacing: 0) {
             lineNumber(side == .old ? line?.oldNumber : line?.newNumber)
-            Text(line?.text ?? " ")
+            diffText(line?.text ?? "", pane: side == .old ? .old : .new, searchLine: searchLine)
                 .font(.system(size: fontSize, design: .monospaced))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
@@ -1018,6 +1137,25 @@ struct GitDiffView: View {
         .onTapGesture {
             if let newNumber = line?.newNumber { selectedNewLine = newNumber }
         }
+    }
+
+    private func diffText(_ text: String, pane: GitDiffContentSearchPane, searchLine: Int) -> Text {
+        guard let results = currentSearchResults,
+              let highlights = results.highlights[pane]?[searchLine], !text.isEmpty else {
+            return Text(text.isEmpty ? " " : text)
+        }
+
+        let activeIndex = contentFindState.activeMatchIndex(matchCount: results.matches.count)
+        var attributed = AttributedString(text)
+        for highlight in highlights {
+            guard let stringRange = Range(highlight.range, in: text),
+                  let range = Range(stringRange, in: attributed) else { continue }
+            attributed[range][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] =
+                highlight.matchIndex == activeIndex
+                ? Color.orange.opacity(0.52)
+                : Color.yellow.opacity(0.28)
+        }
+        return Text(attributed)
     }
 
     private func blameLine(for line: DiffLine?, side: GitBlameSide) -> GitBlameLine? {
@@ -1411,128 +1549,177 @@ struct GitDiffView: View {
         lockedPresentation ?? presentation
     }
 
-    private func usesSelectableTextOverlay(for pane: GitDiffContentSearchPane) -> Bool {
-        let rowCount: Int
-        switch pane {
-        case .unified:
-            rowCount = selectableTextModels.unified.rows.count
-        case .old:
-            rowCount = selectableTextModels.old.rows.count
-        case .new:
-            rowCount = selectableTextModels.new.rows.count
-        }
-        return rowCount <= 12_000
+    private var supportsSelectableTextOverlay: Bool {
+        // Keep the native view mounted while Find takes focus, even if expanding
+        // the context makes the document too large for the selection overlay.
+        Self.shouldBuildSelectableText(for: renderModel)
     }
 
-    private var contentSearchMatches: [GitDiffContentSearchMatch] {
-        switch effectivePresentation {
-        case .unified:
-            return selectableTextModels.unified.searchMatches(
-                query: contentFindState.query,
-                options: contentFindState.options
-            ).map { GitDiffContentSearchMatch(pane: .unified, match: $0) }
-        case .sideBySide:
-            let oldMatches = selectableTextModels.old.searchMatches(
-                query: contentFindState.query,
-                options: contentFindState.options
-            )
-            let newMatches = selectableTextModels.new.searchMatches(
-                query: contentFindState.query,
-                options: contentFindState.options
-            )
-            let oldByLine = Dictionary(grouping: oldMatches, by: \.lineIndex)
-            let newByLine = Dictionary(grouping: newMatches, by: \.lineIndex)
-            let rowCount = max(
-                selectableTextModels.old.rows.count,
-                selectableTextModels.new.rows.count
-            )
-            return (0..<rowCount).flatMap { lineIndex in
-                (oldByLine[lineIndex] ?? []).map {
-                    GitDiffContentSearchMatch(pane: .old, match: $0)
-                } + (newByLine[lineIndex] ?? []).map {
-                    GitDiffContentSearchMatch(pane: .new, match: $0)
-                }
-            }
+    private var activeContentSearchMatch: GitDiffContentSearchMatch? {
+        guard let results = currentSearchResults,
+              let index = contentFindState.activeMatchIndex(matchCount: results.matches.count) else {
+            return nil
         }
-    }
-
-    private func contentSearchPresentation(
-        for pane: GitDiffContentSearchPane
-    ) -> ContentSearchPresentation? {
-        guard contentFindState.isPresented else { return nil }
-        let matches = contentSearchMatches
-        let paneMatches = matches.filter { $0.pane == pane }
-        let activeIndex = contentFindState.activeMatchIndex(matchCount: matches.count)
-        let activeRange = activeIndex.flatMap { index in
-            matches[index].pane == pane ? matches[index].match.range : nil
-        }
-        return ContentSearchPresentation(
-            ranges: paneMatches.map(\.match.range),
-            activeRange: activeRange,
-            navigationRequestID: contentFindState.navigationRequestID
-        )
+        return results.matches[index]
     }
 
     private var activeContentSearchTarget: GitDiffVerticalNavigationTarget? {
-        let matches = contentSearchMatches
-        guard let index = contentFindState.activeMatchIndex(matchCount: matches.count) else {
-            return nil
-        }
-        let active = matches[index]
-        switch active.pane {
-        case .unified:
-            return selectableTextModels.unified.navigationTarget(
-                forLineAt: active.match.lineIndex
-            )
-        case .old:
-            return selectableTextModels.old.navigationTarget(
-                forLineAt: active.match.lineIndex,
-                leadingOffset: 28
-            )
-        case .new:
-            return selectableTextModels.new.navigationTarget(
-                forLineAt: active.match.lineIndex,
-                leadingOffset: 28
-            )
-        }
+        guard let match = activeContentSearchMatch else { return nil }
+        let headerHeight: CGFloat = match.pane == .unified ? 0 : 28
+        return GitDiffVerticalNavigationTarget(
+            offset: headerHeight + CGFloat(match.line) * lineHeight,
+            height: lineHeight
+        )
     }
 
-    private func presentContentFind() {
-        contentFindState.present()
-        if !contentFindState.query.isEmpty,
-           searchExpandedGapIDsSnapshot == nil {
-            searchExpandedGapIDsSnapshot = currentExpandedGapIDs
-            setExpandedGapIDs(gapIDs)
+    private func horizontalSearchReveal(
+        for pane: GitDiffContentSearchPane,
+        leadingInset: CGFloat
+    ) -> GitDiffHorizontalReveal? {
+        guard let match = activeContentSearchMatch, match.pane == pane,
+              let document = searchDocuments[pane] else { return nil }
+        let line = document.lineRange(at: match.line)
+        let text = document.text as NSString
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        ]
+        let start = leadingInset + (text.substring(with: NSRange(
+            location: line.location, length: match.range.location - line.location
+        )) as NSString).size(withAttributes: attributes).width
+        let end = leadingInset + (text.substring(with: NSRange(
+            location: line.location,
+            length: min(NSMaxRange(line), NSMaxRange(match.range)) - line.location
+        )) as NSString).size(withAttributes: attributes).width
+        return GitDiffHorizontalReveal(
+            id: contentFindState.navigationRequestID,
+            start: start,
+            end: end
+        )
+    }
+
+    private func searchDocument(for pane: GitDiffContentSearchPane) -> GitDiffSearchDocument {
+        if let document = searchDocuments[pane] { return document }
+
+        let model: GitDiffSelectableTextModel
+        switch pane {
+        case .unified:
+            model = Self.makeUnifiedSelectableText(
+                diff: diff,
+                renderModel: renderModel,
+                expandedGapIDs: gapIDs,
+                fontSize: fontSize,
+                lineHeight: lineHeight,
+                gapHeight: gapRowHeight
+            )
+        case .old, .new:
+            model = Self.makeSideSelectableText(
+                pane == .old ? .old : .new,
+                diff: diff,
+                renderModel: renderModel,
+                expandedGapIDs: gapIDs,
+                fontSize: fontSize,
+                lineHeight: lineHeight,
+                gapHeight: gapRowHeight
+            )
+        }
+        let document = GitDiffSearchDocument(lines: model.rows.map(\.text))
+        searchDocuments[pane] = document
+        return document
+    }
+
+    private var contentSearchRequest: GitDiffContentSearchRequest? {
+        guard isSearchingContent else { return nil }
+        return GitDiffContentSearchRequest(
+            query: contentFindState.query,
+            options: contentFindState.options,
+            presentation: effectivePresentation
+        )
+    }
+
+    private var currentSearchResults: GitDiffContentSearchResults? {
+        guard searchResults?.request == contentSearchRequest else { return nil }
+        return searchResults
+    }
+
+    private func updateContentSearch(force: Bool = false) {
+        guard let request = contentSearchRequest else {
+            searchResults = nil
+            return
+        }
+        guard force || searchResults?.request != request else { return }
+
+        let panes: [GitDiffContentSearchPane] = request.presentation == .unified ? [.unified] : [.old, .new]
+        let matches = panes.flatMap { pane -> [GitDiffContentSearchMatch] in
+            let document = searchDocument(for: pane)
+            let ranges = pane == searchSelectionPane
+                ? contentFindState.documentMatchRanges(in: document.text)
+                : ContentSearchMatcher.ranges(
+                    in: document.text, query: request.query, options: request.options
+                )
+            return ranges.map { range in
+                GitDiffContentSearchMatch(pane: pane, range: range, line: document.lineIndex(at: range.location))
+            }
+        }
+        // A stable sort retains left-before-right order for matches on the same row.
+        let orderedMatches = panes.count == 1 ? matches : matches.sorted { $0.line < $1.line }
+        var highlights: [GitDiffContentSearchPane: [Int: [GitDiffContentSearchHighlight]]] = [:]
+        for (index, match) in orderedMatches.enumerated() {
+            let document = searchDocument(for: match.pane)
+            for highlight in document.highlights(for: match.range, startingAt: match.line) {
+                highlights[match.pane, default: [:]][highlight.line, default: []].append(
+                    GitDiffContentSearchHighlight(matchIndex: index, range: highlight.range)
+                )
+            }
+        }
+        searchResults = GitDiffContentSearchResults(request: request, matches: orderedMatches, highlights: highlights)
+    }
+
+    private func presentContentFind(in window: NSWindow) {
+        guard let surface = window.firstResponder as? GitDiffSelectableTextViewSurface,
+              let source = surface.findSource, source.owner == findOwner,
+              surface.selectedRange().length > 0 else {
+            contentFindState.present()
+            updateContentSearch()
+            return
+        }
+
+        let selection = surface.selectedRange()
+        let document = searchDocument(for: source.pane)
+        let range = document.projectedSelection(
+            selection,
+            from: surface.model,
+            gapLineCounts: Dictionary(uniqueKeysWithValues: renderModel.gaps.map { ($0.id, $0.count) })
+        )
+        searchSelectionPane = range == nil ? nil : source.pane
+        if let range {
+            contentFindState.present(selection: range, in: document.text)
+        } else {
+            let selectedText = surface.model.copiedText(in: selection)
+            if !selectedText.isEmpty {
+                contentFindState.query = selectedText
+                contentFindState.resetSelection()
+            }
+            contentFindState.present()
+        }
+        updateContentSearch(force: true)
+        if let range, let index = currentSearchResults?.matches.firstIndex(where: {
+            $0.pane == source.pane && $0.range == range
+        }) {
+            contentFindState.currentMatchIndex = index
         }
     }
 
     private func dismissContentFind() {
-        if let snapshot = searchExpandedGapIDsSnapshot {
-            setExpandedGapIDs(snapshot)
-        }
-        searchExpandedGapIDsSnapshot = nil
         contentFindState.dismiss()
+        updateContentSearch()
     }
 
     private func navigateContentFind(by offset: Int) {
         if !contentFindState.isPresented {
-            presentContentFind()
+            contentFindState.present()
+            updateContentSearch()
         }
-        contentFindState.navigate(by: offset, matchCount: contentSearchMatches.count)
-    }
-
-    private func updateGapExpansionForSearch(
-        previousQuery: String,
-        nextQuery: String
-    ) {
-        if previousQuery.isEmpty, !nextQuery.isEmpty {
-            searchExpandedGapIDsSnapshot = currentExpandedGapIDs
-            setExpandedGapIDs(gapIDs)
-        } else if !previousQuery.isEmpty, nextQuery.isEmpty,
-                  let snapshot = searchExpandedGapIDsSnapshot {
-            setExpandedGapIDs(snapshot)
-            searchExpandedGapIDsSnapshot = nil
-        }
+        contentFindState.navigate(by: offset, matchCount: currentSearchResults?.matches.count ?? 0)
     }
 
     private var gapIDs: Set<String> {
@@ -1556,14 +1743,17 @@ struct GitDiffView: View {
     }
 
     private func setExpandedGapIDs(_ nextGapIDs: Set<String>) {
-        guard nextGapIDs != currentExpandedGapIDs else { return }
-        viewportAnchorRequestID = UUID()
+        guard !isSearchingContent, nextGapIDs != currentExpandedGapIDs else { return }
         replaceExpandedGapIDs(nextGapIDs)
-        refreshSelectableText(for: effectivePresentation)
+    }
+
+    private var isSearchingContent: Bool {
+        contentFindState.isPresented && !contentFindState.query.isEmpty
     }
 
     private var currentExpandedGapIDs: Set<String> {
-        controlledExpandedGapIDs?.wrappedValue ?? expandedGapIDs
+        if isSearchingContent { return gapIDs }
+        return controlledExpandedGapIDs?.wrappedValue ?? expandedGapIDs
     }
 
     private func replaceExpandedGapIDs(_ nextGapIDs: Set<String>) {
@@ -1575,7 +1765,7 @@ struct GitDiffView: View {
     }
 
     private func refreshSelectableText(for presentation: GitDiffPresentation) {
-        guard Self.shouldBuildSelectableText(for: renderModel) else {
+        guard Self.shouldBuildSelectableText(for: renderModel, expandedGapIDs: currentExpandedGapIDs) else {
             selectableTextModels = .empty
             return
         }
@@ -1664,9 +1854,14 @@ struct GitDiffView: View {
         Self.lineHeight(for: fontSize)
     }
 
-    private static func shouldBuildSelectableText(for renderModel: GitDiffRenderModel) -> Bool {
-        renderModel.unifiedRows.count <= 12_000
-            && renderModel.sideRows.count <= 12_000
+    private static func shouldBuildSelectableText(
+        for renderModel: GitDiffRenderModel,
+        expandedGapIDs: Set<String> = []
+    ) -> Bool {
+        let addedRows = renderModel.gaps.reduce(0) { count, gap in
+            count + (expandedGapIDs.contains(gap.id) ? gap.count - 1 : 0)
+        }
+        return max(renderModel.unifiedRows.count, renderModel.sideRows.count) + addedRows <= 12_000
     }
 
     private var gapRowHeight: CGFloat {
@@ -2102,6 +2297,18 @@ final class GitDiffHorizontalScrollViewContainer: NSScrollView {
     }
 }
 
+struct GitDiffHorizontalReveal {
+    let id: UUID
+    let start: CGFloat
+    let end: CGFloat
+
+    func offset(from current: CGFloat, viewportWidth: CGFloat) -> CGFloat {
+        if start < current { return start }
+        guard end > current + viewportWidth else { return current }
+        return min(start, end - viewportWidth)
+    }
+}
+
 @MainActor
 struct GitDiffHorizontalScrollView<Content: View>: NSViewRepresentable {
     let identifier: String
@@ -2110,6 +2317,7 @@ struct GitDiffHorizontalScrollView<Content: View>: NSViewRepresentable {
     let synchronization: GitDiffHorizontalScrollSynchronization?
     let showsHorizontalScroller: Bool
     let autohidesHorizontalScroller: Bool
+    let reveal: GitDiffHorizontalReveal?
     let content: Content
 
     init(
@@ -2119,6 +2327,7 @@ struct GitDiffHorizontalScrollView<Content: View>: NSViewRepresentable {
         synchronization: GitDiffHorizontalScrollSynchronization? = nil,
         showsHorizontalScroller: Bool = true,
         autohidesHorizontalScroller: Bool = true,
+        reveal: GitDiffHorizontalReveal? = nil,
         @ViewBuilder content: () -> Content
     ) {
         self.identifier = identifier
@@ -2127,6 +2336,7 @@ struct GitDiffHorizontalScrollView<Content: View>: NSViewRepresentable {
         self.synchronization = synchronization
         self.showsHorizontalScroller = showsHorizontalScroller
         self.autohidesHorizontalScroller = autohidesHorizontalScroller
+        self.reveal = reveal
         self.content = content()
     }
 
@@ -2208,6 +2418,24 @@ struct GitDiffHorizontalScrollView<Content: View>: NSViewRepresentable {
         )
         scrollView.reflectScrolledClipView(scrollView.contentView)
         synchronization?.register(scrollView, contentWidth: contentWidth)
+
+        if let reveal, context.coordinator.lastRevealID != reveal.id,
+           scrollView.contentView.bounds.width > 0 {
+            context.coordinator.lastRevealID = reveal.id
+            let offset = reveal.offset(
+                from: scrollView.contentView.bounds.minX,
+                viewportWidth: scrollView.contentView.bounds.width
+            )
+            if let synchronization {
+                synchronization.scroll(to: offset)
+            } else {
+                scrollView.contentView.scroll(to: NSPoint(
+                    x: min(max(0, offset), maximumOffset),
+                    y: scrollView.contentView.bounds.minY
+                ))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        }
     }
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
@@ -2222,6 +2450,7 @@ struct GitDiffHorizontalScrollView<Content: View>: NSViewRepresentable {
         fileprivate var synchronization: GitDiffHorizontalScrollSynchronization?
         private weak var observedClipView: NSClipView?
         fileprivate var isUpdating = false
+        fileprivate var lastRevealID: UUID?
 
         func observe(
             _ clipView: NSClipView,
