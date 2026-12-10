@@ -1,6 +1,30 @@
 import AppKit
 import SwiftUI
 
+struct DocumentFileContextMenu: ViewModifier {
+    var pathCopyValues: FileSystemPathCopyValues? = nil
+    var copyItem: (() -> Void)? = nil
+    var pasteItem: (() -> Void)? = nil
+    var renameItem: (() -> Void)? = nil
+    var deleteItem: (() -> Void)? = nil
+    var viewGitHistoryItem: (() -> Void)? = nil
+    var openInFinderItem: (() -> Void)? = nil
+    @State private var isPresented = false
+
+    func body(content: Content) -> some View {
+        content.fileSystemPathCopyMenu(
+            pathCopyValues,
+            copyItem: copyItem,
+            pasteItem: pasteItem,
+            renameItem: renameItem,
+            deleteItem: deleteItem,
+            viewGitHistoryItem: viewGitHistoryItem,
+            openInFinderItem: openInFinderItem,
+            isContextMenuPresented: $isPresented
+        )
+    }
+}
+
 struct DocumentHeaderActions: View {
     let canRevealSelectedFile: Bool
     let onRevealSelectedFile: () -> Void
@@ -476,7 +500,8 @@ struct FilesView: View {
                         onOpenFile: { target, line in
                             guard appState.selectedFileURL == fileURL else { return }
                             appState.selectFile(target, line: line)
-                        }
+                        },
+                        fileContextMenu: documentFileContextMenu
                     )
                 } else {
                     let fileURL = appState.selectedFileURL
@@ -532,7 +557,8 @@ struct FilesView: View {
                             guard let fileURL = appState.selectedFileURL else { return }
                             appState.showFileBlameCommitInHistory(hash, fileURL: fileURL)
                         },
-                        importsExpanded: selectedFileImportsExpanded
+                        importsExpanded: selectedFileImportsExpanded,
+                        fileContextMenu: documentFileContextMenu
                     )
                 }
             case .binary(let size):
@@ -669,6 +695,23 @@ struct FilesView: View {
                 guard let index = appState.openFileTabs.firstIndex(where: { $0.url == fileURL }) else { return }
                 appState.openFileTabs[index].importsExpanded = value
             }
+        )
+    }
+
+    private var documentFileContextMenu: DocumentFileContextMenu {
+        guard let fileURL = appState.selectedFileURL?.standardizedFileURL,
+              let rootURL = appState.visibleWorkspaceRootURL,
+              let values = FileSystemPathCopyValues(itemURL: fileURL, rootURL: rootURL) else {
+            return DocumentFileContextMenu()
+        }
+        return DocumentFileContextMenu(
+            pathCopyValues: values,
+            copyItem: { FileSystemClipboard.copyItems(at: [fileURL]) },
+            pasteItem: { requestPaste(into: fileURL, isDirectory: false) },
+            renameItem: { beginRenamingFileItem(fileURL, isDirectory: false) },
+            deleteItem: { beginDeletingSingleFileItem(fileURL, isDirectory: false) },
+            viewGitHistoryItem: { appState.showFileHistory(for: fileURL) },
+            openInFinderItem: { openFileSystemItemInFinder(at: fileURL, isDirectory: false) }
         )
     }
 
@@ -858,15 +901,20 @@ struct FilesView: View {
     }
 
     private func beginDeletingFileItem(_ itemURL: URL, isDirectory: Bool) {
+        let itemURL = itemURL.standardizedFileURL
+        if selectedTreeItems.contains(where: { $0.url == itemURL }) {
+            beginDeletingSelectedFileItems()
+        } else {
+            beginDeletingSingleFileItem(itemURL, isDirectory: isDirectory)
+        }
+    }
+
+    private func beginDeletingSingleFileItem(_ itemURL: URL, isDirectory: Bool) {
         guard let rootURL = appState.visibleWorkspaceRootURL?.standardizedFileURL,
               itemURL.standardizedFileURL != rootURL,
               WorkspaceTreeRefreshPlanner.isSameOrDescendant(itemURL, of: rootURL),
               !isDeletingFileItem else { return }
         let itemURL = itemURL.standardizedFileURL
-        if selectedTreeItems.contains(where: { $0.url == itemURL }) {
-            beginDeletingSelectedFileItems()
-            return
-        }
         deleteFileItemRequest = DeleteFileItemRequest(
             items: [FileTreeItemSelection(url: itemURL, isDirectory: isDirectory)]
         )
@@ -1684,6 +1732,7 @@ struct SourceDocumentView: View {
     var gitBaselineChange: GitFileChange? = nil
     var onGitBlameCommitSelected: ((String) -> Void)? = nil
     var importsExpanded: Binding<Bool>? = nil
+    var fileContextMenu = DocumentFileContextMenu()
     @State private var showsGoToLine = false
     @State private var goToLineInput = ""
     @State private var goToLineError: String?
@@ -1710,16 +1759,22 @@ struct SourceDocumentView: View {
         let searchRanges = contentFindState.isPresented ? contentSearchRanges : []
         VStack(spacing: 0) {
             HStack(spacing: 7) {
-                FileTypeIcon(path: fileName)
-                Text(fileName)
-                    .fontWeight(.semibold)
-                    .lineLimit(1)
-                if isModified {
-                    Circle()
-                        .fill(.orange)
-                        .frame(width: 7, height: 7)
-                        .help("有未保存的改动")
+                HStack(spacing: 7) {
+                    FileTypeIcon(path: fileName)
+                    Text(fileName)
+                        .fontWeight(.semibold)
+                        .lineLimit(1)
+                    if isModified {
+                        Circle()
+                            .fill(.orange)
+                            .frame(width: 7, height: 7)
+                            .help("有未保存的改动")
+                    }
                 }
+                .contentShape(.rect)
+                .modifier(fileContextMenu)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("RepoDesk.DocumentFileName")
                 Spacer()
                 if isSaving {
                     ProgressView()

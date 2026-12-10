@@ -281,6 +281,13 @@ private struct FileSystemContextMenuPresenter: NSViewRepresentable {
         }
 
         func presentMenu(for event: NSEvent, in view: NSView) {
+            let menu = makeMenu()
+            isPresented.wrappedValue = true
+            NSMenu.popUpContextMenu(menu, with: event, for: view)
+            isPresented.wrappedValue = false
+        }
+
+        func makeMenu() -> NSMenu {
             let menu = NSMenu()
             menu.delegate = self
             if expandSubtreeItem != nil {
@@ -333,9 +340,7 @@ private struct FileSystemContextMenuPresenter: NSViewRepresentable {
                 menu.addItem(menuItem("复制名称", symbol: "textformat", action: #selector(copyName)))
             }
 
-            isPresented.wrappedValue = true
-            NSMenu.popUpContextMenu(menu, with: event, for: view)
-            isPresented.wrappedValue = false
+            return menu
         }
 
         func menuWillOpen(_ menu: NSMenu) {
@@ -420,6 +425,10 @@ private struct FileSystemContextMenuPresenter: NSViewRepresentable {
 
     final class RightClickView: NSView {
         weak var coordinator: Coordinator?
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            coordinator?.makeMenu()
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             guard bounds.contains(point), let event = NSApp.currentEvent else { return nil }

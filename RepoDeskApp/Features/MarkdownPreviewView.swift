@@ -14,6 +14,7 @@ struct MarkdownDocumentView: View {
     let onVisibleLineChange: (Int) -> Void
     let onNavigationHandled: (UUID) -> Void
     let onOpenFile: (URL, Int?) -> Void
+    var fileContextMenu = DocumentFileContextMenu()
     @State private var contentFindState = ContentFindState()
     @State private var fileLinkError: String?
 
@@ -24,11 +25,17 @@ struct MarkdownDocumentView: View {
             : []
         VStack(spacing: 0) {
             HStack(spacing: 7) {
-                Image(systemName: "doc.richtext")
-                    .foregroundStyle(.secondary)
-                Text(fileURL.lastPathComponent)
-                    .fontWeight(.semibold)
-                    .lineLimit(1)
+                HStack(spacing: 7) {
+                    Image(systemName: "doc.richtext")
+                        .foregroundStyle(.secondary)
+                    Text(fileURL.lastPathComponent)
+                        .fontWeight(.semibold)
+                        .lineLimit(1)
+                }
+                .contentShape(.rect)
+                .modifier(fileContextMenu)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("RepoDesk.DocumentFileName")
                 Spacer()
                 Text("预览")
                     .font(.caption)
