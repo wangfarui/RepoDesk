@@ -87,6 +87,7 @@ Run `./scripts/verify-local.sh` to prepare the managed Java runtime and verify t
 The XCUITests in `RepoDeskUITests/JavaNavigationUITests.swift` exercise the real editor and Java language server:
 
 - `Command+left click` on a class/type or a method invocation opens its definition, including return/parameter types.
+- While the Java session is not ready, calls on the current class (including `this.method()`) resolve from the current editor buffer without waiting for project indexing. Exact known parameter types distinguish overloads; ambiguous overloads offer declaration candidates with parameter signatures, file names and line numbers. Candidate search also accepts method names and signature text. A ready Java session retains semantic authority.
 - `Command+left click` on the method name at its declaration finds incoming call sites; multiple sites are offered for selection. No callers means no jump, not a fallback to the definition.
 - Plain left click continues to place the caret/select text without navigation.
 - `Command+B` always opens the definition, including when invoked on a method declaration; it never switches to callers.

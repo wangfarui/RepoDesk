@@ -2978,6 +2978,13 @@ final class AppState {
             let hasUnsavedJavaTabs = hasUnsavedDocumentChanges || openFileTabs.contains {
                 $0.url.pathExtension.lowercased() == "java" && $0.text != $0.originalText
             }
+            // Current-document calls can navigate without starting/importing the
+            // whole Java project. This resolver uses the live edit buffer, so it
+            // also remains valid for unsaved changes in the active file.
+            let sourceDefinitionTargets = !hasReadyJavaSession
+                ? await Task.detached(priority: .userInitiated) {
+                    JavaLocalMethodNavigationResolver.targets(for: navigationRequest)
+                }.value.map { self.annotateJavaNavigationTarget($0) } : []
             let sourceCallerTargets = !hasReadyJavaSession && !hasUnsavedJavaTabs
                 && JavaWorkspaceNavigationFallback.isMethodDeclaration(navigationRequest)
                 ? await JavaWorkspaceNavigationFallback.targets(
@@ -2987,6 +2994,8 @@ final class AppState {
             let targets: [JavaNavigationTarget]
             if !myBatisTargets.isEmpty {
                 targets = myBatisTargets
+            } else if !sourceDefinitionTargets.isEmpty {
+                targets = sourceDefinitionTargets
             } else if !sourceCallerTargets.isEmpty {
                 targets = sourceCallerTargets
             } else {

@@ -331,7 +331,7 @@ struct JavaNavigationResultsPopup: View {
             JavaNavigationPopupLayout.matchesFileName(
                 $0.fileURL.lastPathComponent,
                 query: searchQuery
-            )
+            ) || ($0.methodSignature?.localizedCaseInsensitiveContains(searchQuery) == true)
         }
     }
 
@@ -431,7 +431,8 @@ struct JavaNavigationResultsPopup: View {
                 .font(.callout.weight(.semibold))
                 .lineLimit(1)
             Spacer()
-            Text("\(filteredTargets.count) usages")
+            Text(presentation.targets.contains { $0.methodSignature != nil }
+                 ? "\(filteredTargets.count) 个候选" : "\(filteredTargets.count) usages")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             Button("关闭", systemImage: "xmark") { dismiss() }
@@ -447,7 +448,8 @@ struct JavaNavigationResultsPopup: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-            TextField("搜索文件名或类名", text: $searchQuery)
+            TextField(presentation.targets.contains { $0.methodSignature != nil }
+                      ? "搜索文件名、方法或参数签名" : "搜索文件名或类名", text: $searchQuery)
                 .textFieldStyle(.plain)
                 .accessibilityIdentifier("RepoDesk.JavaNavigationResults.Search")
             if !searchQuery.isEmpty {
@@ -796,7 +798,7 @@ private struct JavaUsageTargetRow: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 42, alignment: .trailing)
-            Text(sourceLine ?? target.detail ?? target.name)
+            Text(target.methodSignature ?? sourceLine ?? target.detail ?? target.name)
                 .font(.system(.callout, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -809,13 +811,14 @@ private struct JavaUsageTargetRow: View {
         .contentShape(.rect)
         .help(locationHelp)
         .task(id: target.id) {
-            sourceLine = await loadSourceLine()
+            if target.methodSignature == nil { sourceLine = await loadSourceLine() }
         }
     }
 
     private var locationHelp: String {
         let container = target.containerName.map { " · \($0)" } ?? ""
-        return "\(target.fileURL.path):\(target.range.start.line + 1)\(container)"
+        let signature = target.methodSignature.map { "\($0)\n" } ?? ""
+        return "\(signature)\(target.fileURL.path):\(target.range.start.line + 1)\(container)"
     }
 
     private func loadSourceLine() async -> String? {

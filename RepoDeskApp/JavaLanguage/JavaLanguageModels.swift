@@ -211,6 +211,11 @@ struct JavaNavigationTarget: Equatable, Identifiable, Sendable {
     let kind: JavaSymbolKind?
     var origin: JavaNavigationTargetOrigin? = nil
 
+    var methodSignature: String? {
+        guard kind == .method, let detail, detail.hasPrefix("(") else { return nil }
+        return name + detail
+    }
+
     var id: String {
         "\(fileURL.path):\(range.start.line):\(range.start.character):\(name)"
     }

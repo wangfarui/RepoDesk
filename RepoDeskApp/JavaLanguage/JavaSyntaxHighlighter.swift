@@ -19,7 +19,7 @@ struct JavaSyntaxHighlightSpan: Equatable, Sendable {
 }
 
 enum JavaSyntaxHighlighter {
-    private enum TokenKind: Equatable {
+    enum TokenKind: Equatable {
         case comment
         case identifier
         case keyword
@@ -33,7 +33,7 @@ enum JavaSyntaxHighlighter {
         case type
     }
 
-    private struct Token: Equatable {
+    struct Token: Equatable {
         let kind: TokenKind
         let range: NSRange
         let text: String
@@ -294,7 +294,9 @@ enum JavaSyntaxHighlighter {
         return value.contains("_") || previous == "."
     }
 
-    private static func tokenize(_ text: String) -> [Token] {
+    // Navigation shares the lexer so comments, strings and UTF-16 offsets follow
+    // exactly the same rules as the editor's syntax highlighting.
+    static func tokenize(_ text: String) -> [Token] {
         let source = text as NSString
         var tokens: [Token] = []
         var offset = 0

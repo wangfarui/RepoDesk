@@ -459,6 +459,15 @@ swiftc \
 DYLD_LIBRARY_PATH="${repodesk_library_path}" \
   "${project_dir}/build/verify-java-navigation-first-click"
 
+swiftc \
+  -parse-as-library \
+  -Xcc "-fmodules-cache-path=${module_cache}" \
+  -strict-concurrency=complete -warnings-as-errors \
+  -I "${project_dir}/build" -L "${project_dir}/build" -lRepoDesk \
+  "${project_dir}/scripts/verify-java-local-method-navigation.swift" \
+  -o "${project_dir}/build/verify-java-local-method-navigation"
+DYLD_LIBRARY_PATH="${project_dir}/build" "${project_dir}/build/verify-java-local-method-navigation"
+
 "${script_dir}/bootstrap-java-language-runtime.sh"
 "${script_dir}/bootstrap-jar-decompiler.sh"
 

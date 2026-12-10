@@ -37,6 +37,11 @@ enum JavaWorkspaceNavigationFallback {
         guard request.action == .contextual || request.action == .declaration,
               let workspaceURL else { return [] }
 
+        let localTargets = await Task.detached(priority: .userInitiated) {
+            JavaLocalMethodNavigationResolver.targets(for: request)
+        }.value
+        if !localTargets.isEmpty { return localTargets }
+
         let normalizedWorkspaceURL = workspaceURL.standardizedFileURL
         if isMethodDeclaration(request),
            let symbol = identifier(at: request.position, in: request.documentText),
@@ -76,6 +81,10 @@ enum JavaWorkspaceNavigationFallback {
         let symbol = document.substring(with: symbolRange)
 
         guard !isMethodDeclaration(request) else { return [] }
+        guard !syntaxCache.highlights(in: request.documentText).contains(where: {
+            ($0.style == .comment || $0.style == .string)
+                && NSIntersectionRange($0.range, symbolRange).length > 0
+        }) else { return [] }
 
         if let typeFiles = sourceFilesByType[symbol],
            let target = typeDefinition(named: symbol, files: typeFiles,
@@ -83,9 +92,8 @@ enum JavaWorkspaceNavigationFallback {
             return [target]
         }
 
-        let offset = utf16Offset(for: request.position, in: request.documentText)
         let prefix = (request.documentText as NSString).substring(
-            with: NSRange(location: 0, length: min(offset, (request.documentText as NSString).length))
+            to: symbolRange.location
         )
         let receiver = try? NSRegularExpression(pattern: #"([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*$"#)
             .firstMatch(
@@ -108,8 +116,11 @@ enum JavaWorkspaceNavigationFallback {
             let matchingFiles = sourceFilesByType[typeName] ?? []
             for fileURL in matchingFiles {
                 guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
-                let methodRange = methodNameRange(named: symbol, in: text)
-                guard let range = methodRange ?? fieldNameRange(named: symbol, in: text) else {
+                let methodTargets = JavaLocalMethodNavigationResolver.declarations(
+                    named: symbol, in: text, fileURL: fileURL, typeName: typeName
+                )
+                if !methodTargets.isEmpty { return methodTargets }
+                guard let range = fieldNameRange(named: symbol, in: text) else {
                     continue
                 }
                 return [JavaNavigationTarget(
@@ -119,7 +130,7 @@ enum JavaWorkspaceNavigationFallback {
                     name: symbol,
                     detail: nil,
                     containerName: typeName,
-                    kind: methodRange == nil ? .field : .method
+                    kind: .field
                 )]
             }
         }
@@ -408,20 +419,6 @@ enum JavaWorkspaceNavigationFallback {
             }
         }
         return filesByType
-    }
-
-    private static func methodNameRange(named name: String, in text: String) -> JavaSourceRange? {
-        let pattern = #"\b"# + NSRegularExpression.escapedPattern(for: name) + #"\s*\("#
-        guard let match = try? NSRegularExpression(pattern: pattern).firstMatch(
-            in: text,
-            range: NSRange(location: 0, length: (text as NSString).length)
-        ),
-        match.numberOfRanges > 0 else { return nil }
-        let nameRange = match.range(at: 0)
-        let openParen = (text as NSString).range(of: "(", range: nameRange)
-        let end = openParen.location == NSNotFound ? NSMaxRange(nameRange) : openParen.location
-        let range = NSRange(location: nameRange.location, length: max(0, end - nameRange.location))
-        return sourceRange(in: text, utf16Range: range)
     }
 
     private static func fieldNameRange(named name: String, in text: String) -> JavaSourceRange? {
