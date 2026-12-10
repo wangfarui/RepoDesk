@@ -100,7 +100,70 @@ enum SourceEditorScrollPerformanceVerification {
             updateCount: updateCount
         )
         try await verifyViewportScrolling(source)
+        try verifySearchScrollGesture()
         print("Source editor scroll performance verification passed")
+    }
+
+    private static func verifySearchScrollGesture() throws {
+        let source = String(repeating: "// find " + String(repeating: "long line ", count: 32) + "\n", count: 100)
+        let matches = ContentSearchMatcher.ranges(in: source, query: "find", options: ContentSearchOptions())
+        let editor = NativeCodeEditor(
+            text: .constant(source),
+            isEditable: true,
+            style: .source(fileExtension: "txt"),
+            contentSearch: ContentSearchPresentation(
+                ranges: matches, activeRange: matches[39], navigationRequestID: UUID()
+            ),
+            usesPredominantAxisScrolling: true
+        )
+        let host = NSHostingView(rootView: editor)
+        host.frame = CGRect(x: 0, y: 0, width: 600, height: 400)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        guard let textView = findTextView(in: host),
+              textView.selectedRange() == matches[39],
+              let scroll = textView.enclosingScrollView as? NativeCodeEditorScrollView else {
+            throw viewportFailure("Search match and directional source scroll view must be active")
+        }
+
+        // Core Graphics encodes the gesture and momentum phases separately.
+        try requireWheelDelta(in: scroll, x: -18, y: -3, phase: 1, expected: CGPoint(x: -18, y: 0))
+        try requireWheelDelta(in: scroll, x: -18, y: -3, phase: 2, expected: CGPoint(x: -18, y: 0))
+        try requireWheelDelta(in: scroll, x: 0, y: -4, phase: 2, expected: .zero)
+        try requireWheelDelta(in: scroll, x: 18, y: -3, phase: 2, expected: CGPoint(x: 18, y: 0))
+        try requireWheelDelta(in: scroll, x: 0, y: 0, phase: 4, expected: .zero)
+        try requireWheelDelta(in: scroll, x: 3, y: -8, momentum: 1, expected: CGPoint(x: 3, y: 0))
+        try requireWheelDelta(in: scroll, x: 1, y: -4, momentum: 2, expected: CGPoint(x: 1, y: 0))
+        try requireWheelDelta(in: scroll, x: 0, y: 0, momentum: 3, expected: .zero)
+        try requireWheelDelta(in: scroll, x: 2, y: -22, phase: 1, expected: CGPoint(x: 0, y: -22))
+        try requireWheelDelta(in: scroll, x: 4, y: -20, phase: 2, expected: CGPoint(x: 0, y: -20))
+        scroll.usesPredominantAxisScrolling = false
+        try requireWheelDelta(in: scroll, x: 4, y: -20, phase: 2, expected: CGPoint(x: 4, y: -20))
+    }
+
+    private static func requireWheelDelta(
+        in scroll: NativeCodeEditorScrollView,
+        x: Int32, y: Int32,
+        phase: Int64 = 0, momentum: Int64 = 0,
+        expected: CGPoint
+    ) throws {
+        guard let cgEvent = CGEvent(
+            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+            wheel1: y, wheel2: x, wheel3: 0
+        ) else { throw viewportFailure("Could not create a scroll event") }
+        cgEvent.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+        cgEvent.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentum)
+        guard let event = NSEvent(cgEvent: cgEvent) else {
+            throw viewportFailure("Could not convert the scroll event")
+        }
+        let filtered = scroll.scrollWheelEventFollowingGestureAxis(event)
+        let delta = CGPoint(x: filtered.scrollingDeltaX, y: filtered.scrollingDeltaY)
+        guard delta == expected, filtered.phase == event.phase, filtered.momentumPhase == event.momentumPhase else {
+            throw viewportFailure("Search scroll expected \(expected), got \(delta), phase \(phase), momentum \(momentum)")
+        }
     }
 
     private static func verifyViewportScrolling(_ source: String) async throws {

@@ -621,6 +621,67 @@ final class NativeLineNumberRulerView: NSRulerView {
     }
 }
 
+@MainActor
+final class NativeCodeEditorScrollView: NSScrollView {
+    private enum Axis {
+        case horizontal
+        case vertical
+    }
+
+    private var gestureAxis: Axis?
+
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: scrollWheelEventFollowingGestureAxis(event))
+    }
+
+    func scrollWheelEventFollowingGestureAxis(_ event: NSEvent) -> NSEvent {
+        guard usesPredominantAxisScrolling else {
+            gestureAxis = nil
+            return event
+        }
+
+        let phase = event.phase
+        let momentum = event.momentumPhase
+        let isGesture = !phase.isEmpty || !momentum.isEmpty
+        if phase.contains(.mayBegin) || phase.contains(.began) || !isGesture {
+            gestureAxis = nil
+        }
+        defer {
+            if phase.contains(.cancelled) || momentum.contains(.ended) {
+                gestureAxis = nil
+            }
+        }
+
+        let horizontal = abs(event.scrollingDeltaX)
+        let vertical = abs(event.scrollingDeltaY)
+        guard horizontal > 0 || vertical > 0 else { return event }
+        let axis = gestureAxis ?? (horizontal > vertical ? .horizontal : .vertical)
+        // The direction is shared by the gesture and its momentum. Keep AppKit
+        // in charge of scrolling and remove only the off-axis input.
+        if isGesture { gestureAxis = axis }
+        switch axis {
+        case .horizontal where vertical > 0:
+            return eventWithoutDelta(
+                event, .scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventPointDeltaAxis1
+            )
+        case .vertical where horizontal > 0:
+            return eventWithoutDelta(
+                event, .scrollWheelEventDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventPointDeltaAxis2
+            )
+        default:
+            return event
+        }
+    }
+
+    private func eventWithoutDelta(_ event: NSEvent, _ fields: CGEventField...) -> NSEvent {
+        guard let copy = event.cgEvent?.copy() else { return event }
+        for field in fields {
+            copy.setIntegerValueField(field, value: 0)
+        }
+        return NSEvent(cgEvent: copy) ?? event
+    }
+}
+
 /// A small AppKit-backed editor surface. The unbounded text container is intentional:
 /// code lines scroll horizontally instead of wrapping to the SwiftUI proposal width.
 struct NativeCodeEditor: NSViewRepresentable {
@@ -686,7 +747,7 @@ struct NativeCodeEditor: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let scrollView = NativeCodeEditorScrollView()
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
         scrollView.backgroundColor = .textBackgroundColor
