@@ -986,6 +986,11 @@ struct NativeCodeEditor: NSViewRepresentable {
         private var visibleLineTask: Task<Void, Never>?
         private var sourceHighlightTask: Task<NativeSourceHighlightPlan, Never>?
         private var sourceHighlightGeneration = UUID()
+        private var styledSource: String?
+        private var styledPlan: NativeSourceHighlightPlan?
+        private var styledFontSize: CGFloat?
+        private var pendingStyleEditRange: NSRange?
+
 
         init(
             text: Binding<String>,
@@ -1094,15 +1099,20 @@ struct NativeCodeEditor: NSViewRepresentable {
             sourceHighlightGeneration = UUID()
         }
 
-        func scheduleSourceStyling(_ source: String, after delay: Duration? = nil) {
+        func scheduleSourceStyling(_ source: String, after delay: Duration? = nil, allowsIncremental: Bool = false) {
             guard case .source(let fileExtension) = style else { return }
             cancelSourceStyling()
             let generation = sourceHighlightGeneration
             let tokens = semanticTokens
+            let canReuseAttributes = (allowsIncremental && pendingStyleEditRange != nil) || styledSource == source
+            let previousSource = styledFontSize == fontSize && canReuseAttributes ? styledSource : nil
+            let previousPlan = previousSource == nil ? nil : styledPlan
+            let editedRange = pendingStyleEditRange
             lastAppliedSemanticTokens = tokens
             let task = Task.detached(priority: .userInitiated) {
                 if let delay { try? await Task.sleep(for: delay) }
-                return NativeSourceHighlightPlan.prepare(source, fileExtension: fileExtension, semanticTokens: tokens)
+                return NativeSourceHighlightPlan.prepare(source, fileExtension: fileExtension, semanticTokens: tokens,
+                                                        previousSource: previousSource, previousPlan: previousPlan, editedRange: editedRange)
             }
             sourceHighlightTask = task
             Task { [weak self] in
@@ -1116,6 +1126,10 @@ struct NativeCodeEditor: NSViewRepresentable {
                 isApplyingStyle = true
                 defer { isApplyingStyle = false }
                 NativeTextStyler.apply(plan, fontSize: fontSize, to: storage)
+                styledSource = source
+                styledPlan = plan
+                styledFontSize = fontSize
+                pendingStyleEditRange = nil
                 importFolding?.updatePlaceholder()
             }
         }
@@ -1163,7 +1177,26 @@ struct NativeCodeEditor: NSViewRepresentable {
             let wasCollapsed = importFolding?.region != nil && importFolding?.isExpanded == false
             importFolding?.reveal(affectedCharRange)
             // Reveal before a keystroke can remove or replace invisible source.
-            return !(wasCollapsed && importFolding?.isExpanded == true)
+            guard !(wasCollapsed && importFolding?.isExpanded == true) else { return false }
+            let length = replacementString?.utf16.count ?? affectedCharRange.length
+            let replacement = NSRange(location: affectedCharRange.location, length: length)
+            if let pending = pendingStyleEditRange {
+                let delta = length - affectedCharRange.length
+                let shifted: NSRange
+                if NSMaxRange(pending) <= affectedCharRange.location {
+                    shifted = pending
+                } else if pending.location >= NSMaxRange(affectedCharRange) {
+                    shifted = NSRange(location: pending.location + delta, length: pending.length)
+                } else {
+                    let lower = min(pending.location, replacement.location)
+                    shifted = NSRange(location: lower,
+                        length: max(NSMaxRange(replacement), NSMaxRange(pending) + delta) - lower)
+                }
+                pendingStyleEditRange = NSUnionRange(shifted, replacement)
+            } else {
+                pendingStyleEditRange = replacement
+            }
+            return true
         }
 
         func textDidChange(_ notification: Notification) {
@@ -1181,7 +1214,7 @@ struct NativeCodeEditor: NSViewRepresentable {
             guard (textView as? NativeCodeTextView)?.isComposingText != true else { return }
             configureFont(in: textView)
             if canStyleAsynchronously {
-                scheduleSourceStyling(source, after: .milliseconds(80))
+                scheduleSourceStyling(source, after: .milliseconds(80), allowsIncremental: true)
             } else {
                 let selection = textView.selectedRange()
                 isApplyingStyle = true
@@ -1559,19 +1592,21 @@ enum NativeTextStorageUpdater {
 }
 
 private struct NativeSourceHighlightPlan: Sendable {
-    enum Style: Sendable {
+    enum Style: Hashable, Sendable {
         case java(JavaSyntaxHighlightStyle)
         case xml(XMLSyntaxHighlightStyle)
         case semantic(JavaSemanticTokenStyle)
         case comment, markup, property, keyword
     }
-    struct Span: Sendable {
+    struct Span: Hashable, Sendable {
         let range: NSRange
         let style: Style
     }
     let spans: [Span]
+    var dirtyRange: NSRange? = nil
 
-    static func prepare(_ text: String, fileExtension: String, semanticTokens: [JavaSemanticToken]) -> Self {
+    static func prepare(_ text: String, fileExtension: String, semanticTokens: [JavaSemanticToken],
+                        previousSource: String? = nil, previousPlan: Self? = nil, editedRange: NSRange? = nil) -> Self {
         guard !Task.isCancelled else { return Self(spans: []) }
         var spans: [Span]
         switch fileExtension {
@@ -1594,7 +1629,45 @@ private struct NativeSourceHighlightPlan: Sendable {
                 spans.append(Span(range: range, style: .semantic(token.style)))
             }
         }
-        return Self(spans: spans)
+        guard let previousSource, let previousPlan else { return Self(spans: spans) }
+        let old = Array(previousSource.utf16)
+        let new = Array(text.utf16)
+        var prefix = 0
+        while prefix < min(old.count, new.count), old[prefix] == new[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < min(old.count, new.count) - prefix,
+              old[old.count - suffix - 1] == new[new.count - suffix - 1] { suffix += 1 }
+        let oldEnd = old.count - suffix
+        let newEnd = new.count - suffix
+        let delta = new.count - old.count
+        let shiftedOld = Set(previousPlan.spans.compactMap { span -> Span? in
+            if NSMaxRange(span.range) <= prefix { return span }
+            if span.range.location >= oldEnd {
+                return Span(range: NSRange(location: span.range.location + delta, length: span.range.length), style: span.style)
+            }
+            return nil
+        })
+        let changed = shiftedOld.symmetricDifference(Set(spans))
+        var lower = prefix
+        var upper = newEnd
+        // Same text: only differing semantic/style spans need a new attribute transaction.
+        if previousSource == text { lower = new.count; upper = 0 }
+        if let editedRange {
+            lower = min(lower, editedRange.location)
+            upper = max(upper, NSMaxRange(editedRange))
+        }
+        for span in changed {
+            lower = min(lower, span.range.location)
+            upper = max(upper, NSMaxRange(span.range))
+        }
+        // Repaint the prior token spanning an edit too, including removed colors.
+        for span in previousPlan.spans where span.range.location < oldEnd && NSMaxRange(span.range) > prefix {
+            lower = min(lower, span.range.location)
+            upper = max(upper, min(new.count, max(prefix, NSMaxRange(span.range) + delta)))
+        }
+        let range = upper >= lower ? NSRange(location: lower, length: min(new.count, upper) - lower) : NSRange(location: 0, length: 0)
+        let lines = range.length > 0 || editedRange != nil ? (text as NSString).lineRange(for: range) : range
+        return Self(spans: spans, dirtyRange: lines)
     }
 
     private static func genericSpans(in text: String, fileExtension: String) -> [Span] {
@@ -1636,10 +1709,12 @@ private enum NativeTextStyler {
     static func apply(_ plan: NativeSourceHighlightPlan, fontSize: CGFloat, to storage: NSTextStorage) {
         let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+        let range = NSIntersectionRange(plan.dirtyRange ?? NSRange(location: 0, length: storage.length),
+                                        NSRange(location: 0, length: storage.length))
+        guard range.length > 0 else { return }
         storage.beginEditing()
-        storage.setAttributes([.font: font, .foregroundColor: NSColor.textColor],
-                              range: NSRange(location: 0, length: storage.length))
-        for span in plan.spans {
+        storage.setAttributes([.font: font, .foregroundColor: NSColor.textColor], range: range)
+        for span in plan.spans where NSIntersectionRange(span.range, range).length > 0 {
             let attributes: [NSAttributedString.Key: Any]
             switch span.style {
             case .java(let style): attributes = javaAttributes(for: style, italic: italic)
@@ -1649,7 +1724,7 @@ private enum NativeTextStyler {
             case .markup, .keyword: attributes = [.foregroundColor: NSColor.systemPurple]
             case .property: attributes = [.foregroundColor: NSColor.systemBlue]
             }
-            storage.addAttributes(attributes, range: span.range)
+            storage.addAttributes(attributes, range: NSIntersectionRange(span.range, range))
         }
         storage.endEditing()
     }
