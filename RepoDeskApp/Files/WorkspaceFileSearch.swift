@@ -2,75 +2,56 @@ import Foundation
 
 protocol WorkspaceFileSearching: Sendable {
     func search(in workspaceURL: URL, query: String, limit: Int) async -> [WorkspaceFileEntry]
+    func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope) async -> [WorkspaceFileEntry]
+}
+
+extension WorkspaceFileSearching {
+    func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope) async -> [WorkspaceFileEntry] {
+        await search(in: workspaceURL, query: query, limit: limit).filter { scope.contains($0.url) }
+    }
 }
 
 struct FileSystemWorkspaceSearch: WorkspaceFileSearching {
-    private static let skippedDirectories: Set<String> = [
-        ".git", ".gradle", ".idea", "build", "node_modules", "target"
-    ]
-
     func search(in workspaceURL: URL, query: String, limit: Int = 100) async -> [WorkspaceFileEntry] {
+        await search(in: workspaceURL, query: query, limit: limit, scope: RepositoryFileScope(rootURL: workspaceURL))
+    }
+
+    func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope) async -> [WorkspaceFileEntry] {
+        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !Task.isCancelled, !normalizedQuery.isEmpty, limit > 0 else { return [] }
+        let files = await WorkspaceFileIndex.shared.files(in: scope)
         guard !Task.isCancelled else { return [] }
+        let characters = Array(normalizedQuery.lowercased())
         let worker = Task.detached(priority: .userInitiated) { () -> [WorkspaceFileEntry] in
-            let normalizedQuery = query
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !normalizedQuery.isEmpty,
-                  limit > 0,
-                  let enumerator = FileManager.default.enumerator(
-                    at: workspaceURL,
-                    includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
-                    options: [],
-                    errorHandler: { _, _ in true }
-                  ) else {
-                return []
-            }
             var matches: [(entry: WorkspaceFileEntry, score: Int)] = []
-            while !Task.isCancelled, let url = enumerator.nextObject() as? URL {
-                guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey]) else {
-                    continue
-                }
-                if values.isDirectory == true {
-                    if Self.skippedDirectories.contains(url.lastPathComponent)
-                        || url.lastPathComponent.hasPrefix(".")
-                        || ["app", "framework", "bundle", "xcodeproj"].contains(url.pathExtension.lowercased()) {
-                        enumerator.skipDescendants()
-                    }
-                    continue
-                }
-                guard values.isRegularFile == true,
-                      !url.lastPathComponent.hasPrefix("."),
-                      let score = Self.fuzzyScore(
-                          query: normalizedQuery,
-                          candidate: url.lastPathComponent
-                      ) else { continue }
-                matches.append((
-                    WorkspaceFileEntry(url: url, name: url.lastPathComponent, isDirectory: false),
-                    score
-                ))
+            var directoryOwnership: [String: Bool] = [:]
+            for file in files {
+                guard !Task.isCancelled else { return [] }
+                guard let score = Self.fuzzyScore(query: characters, candidate: file.foldedName) else { continue }
+                let url = URL(fileURLWithPath: file.path)
+                let parent = url.deletingLastPathComponent()
+                let owned = directoryOwnership[parent.path] ?? scope.contains(parent)
+                directoryOwnership[parent.path] = owned
+                guard owned else { continue }
+                matches.append((WorkspaceFileEntry(url: url, name: file.name, isDirectory: false), score))
             }
-            guard !Task.isCancelled else { return [] }
             let ranked = try? matches.sorted {
-                    try Task.checkCancellation()
-                    if $0.score != $1.score { return $0.score > $1.score }
-                    let nameOrder = $0.entry.name.localizedStandardCompare($1.entry.name)
-                    if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
-                    return $0.entry.url.path < $1.entry.url.path
-                }
+                try Task.checkCancellation()
+                if $0.score != $1.score { return $0.score > $1.score }
+                let order = $0.entry.name.localizedStandardCompare($1.entry.name)
+                return order == .orderedSame ? $0.entry.url.path < $1.entry.url.path : order == .orderedAscending
+            }
             return (ranked ?? []).prefix(limit).map(\.entry)
         }
         return await withTaskCancellationHandler {
             if Task.isCancelled { worker.cancel() }
             return await worker.value
-        } onCancel: {
-            worker.cancel()
-        }
+        } onCancel: { worker.cancel() }
     }
 
     /// Returns a relevance score when every query character appears in order.
     /// Prefix and contiguous matches rank ahead of loose subsequence matches.
-    private static func fuzzyScore(query: String, candidate: String) -> Int? {
-        let query = Array(query.lowercased())
-        let candidate = Array(candidate.lowercased())
+    private static func fuzzyScore(query: [Character], candidate: String) -> Int? {
         guard !query.isEmpty, !candidate.isEmpty else { return nil }
 
         var queryIndex = 0

@@ -607,7 +607,7 @@ struct RepoDeskSettingsView: View {
                 SettingsSection(title: "索引控制", systemImage: "arrow.triangle.2.circlepath") {
                     SettingsRow(
                         title: "运行状态",
-                        description: "非 Java Repository 不启动 JVM；前台操作始终优先于后台预索引。"
+                        description: "Java 语义请求按需启动 JVM；仅选择 Repository 不启动，前台操作优先。"
                     ) {
                         Text(javaRuntimeStatusText)
                             .foregroundStyle(.secondary)
@@ -627,7 +627,7 @@ struct RepoDeskSettingsView: View {
                     }
                     SettingsRow(
                         title: "资源默认值",
-                        description: "恢复为 1 个 JVM、每个 2 核、2 GB 堆内存和 10 GB 缓存。"
+                        description: "恢复为 1 个 JVM、每个 2 核、2 GB 堆内存和 3 GB 缓存。"
                     ) {
                         Button("恢复", systemImage: "arrow.counterclockwise") {
                             javaIndexSettingsDraft = .default

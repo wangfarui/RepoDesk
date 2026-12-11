@@ -1225,8 +1225,7 @@ struct FilesView: View {
     }
 
     private func visibleEntries(_ entries: [WorkspaceFileEntry]) -> [WorkspaceFileEntry] {
-        guard !appState.showsHiddenFiles else { return entries }
-        return entries.filter { !$0.name.hasPrefix(".") }
+        appState.visibleFileEntries(entries)
     }
 
     private struct TreeRow: Identifiable {
@@ -1575,9 +1574,7 @@ private struct FileTreeEntryView: View {
         var currentURL = entry.url.standardizedFileURL
         for _ in 0..<32 {
             guard let children = appState.fileChildren[currentURL] else { break }
-            let visibleChildren = appState.showsHiddenFiles
-                ? children
-                : children.filter { !$0.name.hasPrefix(".") }
+            let visibleChildren = appState.visibleFileEntries(children)
             guard visibleChildren.count == 1,
                   let child = visibleChildren.first,
                   child.isDirectory else { break }
@@ -1611,8 +1608,7 @@ private struct FileTreeEntryView: View {
     private var siblingURLs: [URL] {
         let parentURL = entry.url.deletingLastPathComponent().standardizedFileURL
         let siblings = appState.fileChildren[parentURL] ?? []
-        return siblings
-            .filter { appState.showsHiddenFiles || !$0.name.hasPrefix(".") }
+        return appState.visibleFileEntries(siblings)
             .map { Self.commandItemURL(for: $0, appState: appState) }
     }
 
@@ -1657,8 +1653,7 @@ private struct FileTreeEntryView: View {
 
     private var visibleChildren: [WorkspaceFileEntry] {
         let children = appState.fileChildren[displayedDirectoryURL] ?? []
-        guard !appState.showsHiddenFiles else { return children }
-        return children.filter { !$0.name.hasPrefix(".") }
+        return appState.visibleFileEntries(children)
     }
 
     private func matchesFileTreeShortcut(_ keyPress: KeyPress, id: AppShortcutID) -> Bool {

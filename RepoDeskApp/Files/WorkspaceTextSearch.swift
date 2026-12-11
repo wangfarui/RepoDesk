@@ -9,6 +9,8 @@ struct WorkspaceTextSearchResult: Equatable, Identifiable, Sendable {
 }
 
 protocol WorkspaceTextSearching: Sendable {
+    func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope,
+                onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void) async -> [WorkspaceTextSearchResult]
     func search(in workspaceURL: URL, query: String, limit: Int) async -> [WorkspaceTextSearchResult]
     func search(
         in workspaceURL: URL, query: String, limit: Int,
@@ -17,6 +19,13 @@ protocol WorkspaceTextSearching: Sendable {
 }
 
 extension WorkspaceTextSearching {
+    func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope,
+                onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void) async -> [WorkspaceTextSearchResult] {
+        await search(in: workspaceURL, query: query, limit: limit, onUpdate: { results in
+            onUpdate(results.filter { scope.contains($0.fileURL) })
+        }).filter { scope.contains($0.fileURL) }
+    }
+
     func search(
         in workspaceURL: URL, query: String, limit: Int,
         onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void
@@ -41,6 +50,12 @@ struct FileSystemWorkspaceTextSearch: WorkspaceTextSearching {
         in workspaceURL: URL, query: String, limit: Int,
         onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void
     ) async -> [WorkspaceTextSearchResult] {
+        await search(in: workspaceURL, query: query, limit: limit,
+                     scope: RepositoryFileScope(rootURL: workspaceURL), onUpdate: onUpdate)
+    }
+
+    func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope,
+                onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void) async -> [WorkspaceTextSearchResult] {
         guard !Task.isCancelled else { return [] }
         let worker = Task.detached(priority: .userInitiated) {
             let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -65,9 +80,7 @@ struct FileSystemWorkspaceTextSearch: WorkspaceTextSearching {
                 if values.isDirectory == true {
                     // Source repositories ending in .service are macOS packages too.
                     // Skip known generated/app bundles explicitly instead of all packages.
-                    if Self.skippedDirectories.contains(url.lastPathComponent)
-                        || url.lastPathComponent.hasPrefix(".")
-                        || ["app", "framework", "bundle", "xcodeproj"].contains(url.pathExtension.lowercased()) {
+                    if scope.skipsSearchDirectory(url) {
                         enumerator.skipDescendants()
                     }
                     continue

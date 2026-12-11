@@ -2,6 +2,17 @@ import Foundation
 
 protocol WorkspaceFileBrowsing: Sendable {
     func children(of directoryURL: URL) async throws -> [WorkspaceFileEntry]
+    func children(of directoryURL: URL, scope: RepositoryFileScope) async throws -> [WorkspaceFileEntry]
+}
+
+extension WorkspaceFileBrowsing {
+    func children(of directoryURL: URL, scope: RepositoryFileScope) async throws -> [WorkspaceFileEntry] {
+        guard scope.contains(directoryURL) else { return [] }
+        let children = try await children(of: directoryURL)
+        return await Task.detached(priority: .userInitiated) {
+            children.filter { !$0.isDirectory || scope.contains($0.url) }
+        }.value
+    }
 }
 
 struct FileSystemWorkspaceBrowser: WorkspaceFileBrowsing {
@@ -19,7 +30,9 @@ struct FileSystemWorkspaceBrowser: WorkspaceFileBrowsing {
                     return nil
                 }
                 return WorkspaceFileEntry(
-                    url: url,
+                    // Keep the caller's path namespace. FileManager may resolve
+                    // /var to /private/var, which would lose expansion/cache identity.
+                    url: directoryURL.appendingPathComponent(url.lastPathComponent, isDirectory: values.isDirectory == true),
                     name: url.lastPathComponent,
                     isDirectory: values.isDirectory == true
                 )

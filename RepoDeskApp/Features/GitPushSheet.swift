@@ -7,6 +7,18 @@ struct GitPushSheet: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var targetFieldFocused: Bool
 
+    @State private var repositoryID: RegisteredRepository.ID?
+    @State private var isPresented = true
+
+    init(appState: AppState) {
+        self.appState = appState
+        _repositoryID = State(initialValue: appState.selectedRepositoryID)
+    }
+
+    private var repository: RegisteredRepository? {
+        appState.repositories.first { $0.id == repositoryID }
+    }
+
     @State private var preparation: GitPushPreparation?
     @State private var targetBranch = ""
     @State private var selectedCommitHashes: Set<String> = []
@@ -57,6 +69,7 @@ struct GitPushSheet: View {
         )
         .background(Color(nsColor: .windowBackgroundColor))
         .onDisappear {
+            isPresented = false
             pushDiffWindow.close()
         }
         .task {
@@ -93,7 +106,7 @@ struct GitPushSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Push Commits")
                     .font(.headline)
-                if let repository = appState.selectedRepository {
+                if let repository = repository {
                     Text(repository.name)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -357,6 +370,7 @@ struct GitPushSheet: View {
                     pushDiffWindow.present(title: "Push Diff - \(fileName(file.path))") {
                         GitPushFileDiffWindowContent(
                             appState: appState,
+                            repositoryID: repositoryID,
                             range: commitRange,
                             file: file,
                             close: { pushDiffWindow.close() }
@@ -396,7 +410,8 @@ struct GitPushSheet: View {
                 guard let preparation else { return }
                 isPushing = true
                 Task {
-                    let succeeded = await appState.push(preparation)
+                    let succeeded = await appState.push(preparation, repositoryID: repositoryID)
+                    guard isPresented, appState.selectedRepositoryID == repositoryID else { return }
                     isPushing = false
                     if succeeded {
                         pushDiffWindow.close()
@@ -441,7 +456,7 @@ struct GitPushSheet: View {
         return HistoryFileOutlineBuilder.rows(
             files: commitRange.files,
             namespace: "push",
-            repositoryName: appState.selectedRepository?.name ?? "Repository",
+            repositoryName: repository?.name ?? "Repository",
             grouping: .directory,
             expandedNodeIDs: expandedFileNodeIDs,
             modulePath: { _ in "." }
@@ -453,7 +468,7 @@ struct GitPushSheet: View {
         isLoadingPreparation = true
         preparationError = nil
         do {
-            let loaded = try await appState.pushPreparation(targetRemoteBranch: target)
+            let loaded = try await appState.pushPreparation(targetRemoteBranch: target, repositoryID: repositoryID)
             try Task.checkCancellation()
             preparation = loaded
             targetBranch = loaded.targetRemoteBranch
@@ -482,7 +497,7 @@ struct GitPushSheet: View {
         isLoadingRange = true
         rangeError = nil
         do {
-            let loaded = try await appState.pushCommitRange(selectedCommits)
+            let loaded = try await appState.pushCommitRange(selectedCommits, repositoryID: repositoryID)
             try Task.checkCancellation()
             commitRange = loaded
             expandedFileNodeIDs = HistoryFileOutlineBuilder.expandableNodeIDs(
@@ -515,6 +530,7 @@ private struct GitPushCommitSelectionID: Hashable {
 @MainActor
 struct GitPushFileDiffWindowContent: View {
     @Bindable var appState: AppState
+    var repositoryID: RegisteredRepository.ID? = nil
     let range: GitPushCommitRange
     let file: GitCommitFile
     let close: () -> Void
@@ -601,7 +617,7 @@ struct GitPushFileDiffWindowContent: View {
         }
         do {
             let loaded = try await Self.loadWithTimeout {
-                try await appState.pushFileDiff(range: range, file: file)
+                try await appState.pushFileDiff(range: range, file: file, repositoryID: repositoryID)
             }
             try Task.checkCancellation()
             guard loadRequestID == requestID else { return }

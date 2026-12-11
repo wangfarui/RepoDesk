@@ -49,7 +49,7 @@ struct SystemWorkspaceChangeMonitor: WorkspaceChangeMonitoring {
     }
 
     func events(in workspaceURL: URL) -> AsyncStream<WorkspaceChangeBatch> {
-        AsyncStream(bufferingPolicy: .bufferingNewest(8)) { continuation in
+        AsyncStream(bufferingPolicy: .unbounded) { continuation in
             let observer = WorkspaceFSEventObserver(
                 workspaceURL: workspaceURL.standardizedFileURL,
                 debounceInterval: debounceInterval,
@@ -339,6 +339,27 @@ private final class WorkspaceFSEventObserver: @unchecked Sendable {
         var snapshot: [String: PollingFingerprint] = [:]
         for case let itemURL as URL in enumerator {
             guard let values = try? itemURL.resourceValues(forKeys: keys) else { continue }
+            if values.isDirectory == true, RepositoryFileScope.skippedSearchDirectories.contains(itemURL.lastPathComponent) {
+                if itemURL.lastPathComponent == ".git" {
+                    for name in ["HEAD", "index", "packed-refs", "refs"] {
+                        let metadata = itemURL.appendingPathComponent(name)
+                        if let attrs = try? metadata.resourceValues(forKeys: keys) {
+                            snapshot[metadata.path] = PollingFingerprint(modificationDate: attrs.contentModificationDate,
+                                fileSize: attrs.fileSize, isDirectory: attrs.isDirectory == true)
+                        }
+                        if name == "refs", let refs = FileManager.default.enumerator(at: metadata,
+                            includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true }) {
+                            for case let reference as URL in refs {
+                                if let attrs = try? reference.resourceValues(forKeys: keys) {
+                                    snapshot[reference.path] = PollingFingerprint(modificationDate: attrs.contentModificationDate,
+                                        fileSize: attrs.fileSize, isDirectory: attrs.isDirectory == true)
+                                }
+                            }
+                        }
+                    }
+                }
+                enumerator.skipDescendants()
+            }
             snapshot[itemURL.standardizedFileURL.path] = PollingFingerprint(
                 modificationDate: values.contentModificationDate,
                 fileSize: values.fileSize,

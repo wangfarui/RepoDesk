@@ -6,6 +6,7 @@ struct GitRemoteOperationStatusView: View {
     let state: GitRemoteOperationState
     let retry: () -> Void
     let dismiss: () -> Void
+    var resolveConflicts: () -> Void = {}
 
     @State private var showsErrorDetails = false
 
@@ -69,7 +70,9 @@ struct GitRemoteOperationStatusView: View {
                     systemImage: "exclamationmark.triangle.fill",
                     title: "Pull 已暂停：发现 \(fileCount) 个冲突",
                     detail: "\(context.repositoryName) · \(context.branch) · 请先完成冲突解决"
-                ) { EmptyView() }
+                ) {
+                    Button("解决冲突", action: resolveConflicts)
+                }
             }
         }
         .onChange(of: state) { _, _ in

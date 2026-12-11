@@ -1,6 +1,8 @@
 import Foundation
 
 protocol GitRepositoryReading: Sendable {
+    func includesAnyUnignoredPath(repositoryURL: URL, paths: [String]) async throws -> Bool
+    func trackedGitlinkPaths(repositoryURL: URL) async throws -> Set<String>
     func lineChangeBaseline(repositoryURL: URL, path: String, originalPath: String?) async throws -> String?
     func lineChanges(
         repositoryURL: URL, path: String, originalPath: String?, text: String
@@ -76,6 +78,9 @@ protocol GitRepositoryReading: Sendable {
 }
 
 extension GitRepositoryReading {
+    func includesAnyUnignoredPath(repositoryURL: URL, paths: [String]) async throws -> Bool { true }
+    func trackedGitlinkPaths(repositoryURL: URL) async throws -> Set<String> { [] }
+
     func history(
         repositoryURL: URL,
         path: String?,
@@ -252,6 +257,33 @@ struct SystemGitRepositoryReader: GitRepositoryReading {
         self.commandRunner = commandRunner
         self.gitURL = gitURL
         self.diagnosticLogger = diagnosticLogger
+    }
+
+    func includesAnyUnignoredPath(repositoryURL: URL, paths: [String]) async throws -> Bool {
+        // check-ignore honors tracked files. A nested Git root alone does not
+        // prove that its files are absent from the parent Git repository.
+        for start in stride(from: 0, to: paths.count, by: 128) {
+            let group = Array(paths[start..<min(paths.count, start + 128)])
+            let arguments = ["check-ignore", "--"] + group
+            let result = try await runGitResult(arguments, in: repositoryURL)
+            guard result.terminationStatus == 0 || result.terminationStatus == 1 else {
+                throw GitRepositoryError.commandFailed(arguments: arguments, message: decodedError(result))
+            }
+            // Git C-quotes control characters, so every ignored argument emits
+            // exactly one line even for filenames containing tabs or newlines.
+            let ignoredCount = result.standardOutput.split(separator: 10).count
+            if ignoredCount != group.count { return true }
+        }
+        return false
+    }
+
+    func trackedGitlinkPaths(repositoryURL: URL) async throws -> Set<String> {
+        let data = try await runGit(["ls-files", "--stage", "-z"], in: repositoryURL, allowsEmptyOutput: true)
+        let mode = Data("160000 ".utf8)
+        return Set(data.split(separator: 0).compactMap { record -> String? in
+            guard record.starts(with: mode), let tab = record.firstIndex(of: 9) else { return nil }
+            return String(decoding: record[record.index(after: tab)...], as: UTF8.self)
+        })
     }
 
     func lineChangeBaseline(repositoryURL: URL, path: String, originalPath: String?) async throws -> String? {

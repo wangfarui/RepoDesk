@@ -31,6 +31,7 @@ struct RootView: View {
     @State private var showsFileSearch = false
     @State private var showsFullTextSearch = false
     @State private var showsPushSheet = false
+    @State private var showsMergeConflictResolver = false
     @State private var showsRepositoryPicker = false
     @State private var showsBranchPicker = false
     @State private var repositoryQuery = ""
@@ -54,26 +55,7 @@ struct RootView: View {
                 if appState.workspace != nil {
                     sectionNavigationBar
                     Divider()
-                    if let message = appState.branchOperationStatusMessage {
-                        GitOperationStatusBand(
-                            tint: .blue,
-                            systemImage: "info.circle.fill",
-                            title: message,
-                            dismiss: { appState.branchOperationStatusMessage = nil }
-                        ) { EmptyView() }
-                        .accessibilityIdentifier("RepoDesk.BranchOperation.Status")
-                        Divider()
-                    }
-                    if appState.gitRemoteOperationState != .idle {
-                        GitRemoteOperationStatusView(
-                            state: appState.gitRemoteOperationState,
-                            retry: {
-                                Task { await appState.retryGitRemoteOperation() }
-                            },
-                            dismiss: appState.dismissGitRemoteOperationResult
-                        )
-                        Divider()
-                    }
+                    gitOperationFeedback
                 }
 
                 Group {
@@ -90,11 +72,11 @@ struct RootView: View {
                                     appState.chooseWorkspace()
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(appState.isGitWriteOperationRunning)
+                                .disabled(appState.hasActiveGitOperations)
                                 Button("关闭 Workspace") {
                                     appState.closeWorkspace()
                                 }
-                                .disabled(appState.isGitWriteOperationRunning)
+                                .disabled(appState.hasActiveGitOperations)
                             }
                         }
                     } else {
@@ -132,7 +114,8 @@ struct RootView: View {
             Button("取消", role: .cancel) { branchToRename = nil }
             Button("Rename") {
                 guard let branch = branchToRename else { return }
-                Task { await appState.renameBranch(branch, to: renamedBranchName) }
+                let newName = renamedBranchName
+                performRepositoryGitOperation { await appState.renameBranch(branch, to: newName) }
                 branchToRename = nil
             }
         } message: {
@@ -142,7 +125,7 @@ struct RootView: View {
             Button("取消", role: .cancel) { branchToDelete = nil }
             Button("Delete", role: .destructive) {
                 guard let branch = branchToDelete else { return }
-                Task { await appState.deleteBranch(branch) }
+                performRepositoryGitOperation { await appState.deleteBranch(branch) }
                 branchToDelete = nil
             }
         } message: {
@@ -154,7 +137,7 @@ struct RootView: View {
             Button("暂存") {
                 let message = stashMessage
                 stashMessage = ""
-                Task { await appState.stashChanges(message: message) }
+                performRepositoryGitOperation { await appState.stashChanges(message: message) }
             }
         } message: {
             Text("当前 Repository 的已跟踪和未跟踪改动都会被暂存。")
@@ -164,7 +147,7 @@ struct RootView: View {
             Button("删除", role: .destructive) {
                 guard let stash = stashToDelete else { return }
                 stashToDelete = nil
-                Task { await appState.dropStash(stash) }
+                performRepositoryGitOperation { await appState.dropStash(stash) }
             }
         } message: {
             Text(stashToDelete.map { "将删除 \($0.reference) · \($0.message)，此操作无法撤销。" } ?? "")
@@ -227,11 +210,6 @@ struct RootView: View {
         } message: {
             Text(appState.jumpToSourceErrorMessage ?? "文件不可用")
         }
-        .alert("Git 操作失败", isPresented: gitOperationErrorAlertBinding) {
-            Button("确定", role: .cancel) { appState.branchOperationErrorMessage = nil }
-        } message: {
-            Text(appState.branchOperationErrorMessage ?? "未知错误")
-        }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 repositoryNavigationControls
@@ -250,7 +228,7 @@ struct RootView: View {
                     }
                 }
                 .labelStyle(.iconOnly)
-                .disabled(appState.workspace == nil || appState.isGitWriteOperationRunning)
+                .disabled(appState.workspace == nil)
                 .keyboardShortcut(appState.shortcut(for: .refresh).keyEquivalent, modifiers: appState.shortcut(for: .refresh).eventModifiers)
                 .help("刷新 Repository 和文件状态")
             }
@@ -283,12 +261,12 @@ struct RootView: View {
                     Button("打开 Workspace…", systemImage: "folder.badge.plus") {
                         appState.chooseWorkspace()
                     }
-                    .disabled(appState.isGitWriteOperationRunning)
+                    .disabled(appState.hasActiveGitOperations)
 
                     Button("关闭 Workspace", systemImage: "xmark.circle") {
                         appState.closeWorkspace()
                     }
-                    .disabled(appState.workspace == nil || appState.isGitWriteOperationRunning)
+                    .disabled(appState.workspace == nil || appState.hasActiveGitOperations)
 
                     Button("查看诊断日志", systemImage: "doc.text.magnifyingglass") {
                         revealDiagnosticLog()
@@ -301,7 +279,7 @@ struct RootView: View {
                                 Button(workspace.name) {
                                     appState.openRecentWorkspace(workspace)
                                 }
-                                .disabled(appState.isGitWriteOperationRunning)
+                                .disabled(appState.hasActiveGitOperations)
                             }
                         }
                     }
@@ -309,6 +287,15 @@ struct RootView: View {
                 .labelStyle(.iconOnly)
                 .help("工作区")
             }
+        }
+        .onChange(of: appState.navigationContext) { _, _ in
+            resetRepositoryPresentations()
+        }
+        .onChange(of: appState.gitOperationRepositoryID) { _, _ in
+            resetRepositoryPresentations()
+        }
+        .onChange(of: appState.selectedRepositoryID) { _, _ in
+            resetRepositoryPresentations()
         }
         .task(id: appState.selectedRepositoryID) {
             async let snapshot: Void = appState.monitorCurrentRepository()
@@ -322,17 +309,6 @@ struct RootView: View {
         }
         .task(id: repositorySnapshotTaskID) {
             await ensureWorkspaceRepositorySnapshots()
-        }
-        .task(id: appState.branchOperationStatusMessage) {
-            guard let message = appState.branchOperationStatusMessage else { return }
-            do {
-                try await Task.sleep(for: .seconds(5))
-            } catch {
-                return
-            }
-            if appState.branchOperationStatusMessage == message {
-                appState.branchOperationStatusMessage = nil
-            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, appState.refreshesWhenBecomingActive {
@@ -359,12 +335,12 @@ struct RootView: View {
     private var gitOperationsButton: some View {
         Menu {
             Button {
-                Task { await appState.performGitRemoteOperation(.fetch) }
+                performRepositoryGitOperation { await appState.performGitRemoteOperation(.fetch) }
             } label: {
                 Label("Fetch", systemImage: "arrow.triangle.2.circlepath")
             }
             Button {
-                Task { await appState.performGitRemoteOperation(.pull) }
+                performRepositoryGitOperation { await appState.performGitRemoteOperation(.pull) }
             } label: {
                 Label("Pull", systemImage: "arrow.down.circle")
             }
@@ -386,7 +362,7 @@ struct RootView: View {
                     ForEach(appState.gitStashes) { stash in
                         Menu {
                             Button {
-                                Task { await appState.unstashChanges(stash) }
+                                performRepositoryGitOperation { await appState.unstashChanges(stash) }
                             } label: {
                                 Label("恢复暂存", systemImage: "tray.and.arrow.down")
                             }
@@ -433,11 +409,93 @@ struct RootView: View {
         }
     }
 
-    private var gitOperationErrorAlertBinding: Binding<Bool> {
-        Binding(
-            get: { appState.branchOperationErrorMessage != nil },
-            set: { if !$0 { appState.branchOperationErrorMessage = nil } }
-        )
+    private var gitOperationRepositoryName: String? {
+        appState.repositories.first { $0.id == appState.gitOperationRepositoryID }?.name
+    }
+
+    @ViewBuilder
+    private var gitOperationFeedback: some View {
+        if appState.isSwitchingBranch || appState.isPerformingBranchOperation {
+            GitOperationStatusBand(
+                tint: .accentColor,
+                showsProgress: true,
+                systemImage: "arrow.triangle.2.circlepath",
+                title: appState.isSwitchingBranch ? "正在切换分支…" : "正在执行分支操作…",
+                detail: gitOperationRepositoryName,
+                canDismiss: false,
+                dismiss: {}
+            ) { EmptyView() }
+            Divider()
+        }
+        if let message = appState.branchOperationErrorMessage ?? appState.branchSwitchErrorMessage {
+            GitOperationStatusBand(
+                tint: .red,
+                systemImage: "exclamationmark.triangle.fill",
+                title: "Git 操作失败",
+                detail: message,
+                dismiss: {
+                    appState.branchOperationErrorMessage = nil
+                    appState.branchSwitchErrorMessage = nil
+                }
+            ) { EmptyView() }
+            Divider()
+        }
+        if let message = appState.branchOperationStatusMessage {
+            GitOperationStatusBand(
+                tint: .blue,
+                systemImage: "info.circle.fill",
+                title: message,
+                dismiss: { appState.branchOperationStatusMessage = nil }
+            ) { EmptyView() }
+            .accessibilityIdentifier("RepoDesk.BranchOperation.Status")
+            Divider()
+        }
+        if appState.mergeSourceBranch != nil,
+           !appState.gitRemoteOperationState.blocksGitOperations {
+            GitOperationStatusBand(
+                tint: .orange,
+                systemImage: "exclamationmark.triangle.fill",
+                title: "合并需要解决冲突",
+                detail: gitOperationRepositoryName,
+                canDismiss: false,
+                dismiss: {}
+            ) {
+                Button("解决冲突") { showsMergeConflictResolver = true }
+            }
+            Divider()
+        }
+        if appState.gitRemoteOperationState != .idle {
+            GitRemoteOperationStatusView(
+                state: appState.gitRemoteOperationState,
+                retry: {
+                    performRepositoryGitOperation { await appState.retryGitRemoteOperation() }
+                },
+                dismiss: appState.dismissGitRemoteOperationResult,
+                resolveConflicts: { showsMergeConflictResolver = true }
+            )
+            Divider()
+        }
+    }
+
+    private func performRepositoryGitOperation(_ operation: @escaping @MainActor () async -> Void) {
+        let repositoryID = appState.gitOperationRepositoryID
+        Task {
+            guard repositoryID == appState.gitOperationRepositoryID else { return }
+            await operation()
+        }
+    }
+
+    private func resetRepositoryPresentations() {
+        showsPushSheet = false
+        showsMergeConflictResolver = false
+        showsBranchPicker = false
+        branchWithOpenActions = nil
+        branchToRename = nil
+        branchToDelete = nil
+        renamedBranchName = ""
+        showsStashMessagePrompt = false
+        stashMessage = ""
+        stashToDelete = nil
     }
 
     private var stashDeletePresented: Binding<Bool> {
@@ -831,29 +889,29 @@ struct RootView: View {
             if branch.isRemote {
                 branchAction("Checkout", systemImage: "arrow.right.circle") {
                     closeBranchPopovers()
-                    Task { _ = await appState.switchBranch(branch) }
+                    performRepositoryGitOperation { _ = await appState.switchBranch(branch) }
                 }
             } else {
                 if !branch.isCurrent {
                     branchAction("Checkout", systemImage: "arrow.right.circle") {
                         closeBranchPopovers()
-                        Task { _ = await appState.switchBranch(branch) }
+                        performRepositoryGitOperation { _ = await appState.switchBranch(branch) }
                     }
                     branchAction("Merge '\(branch.name)' into '\(currentBranchTitle)'", systemImage: "arrow.triangle.merge") {
                         closeBranchPopovers()
-                        Task { await appState.mergeBranch(branch) }
+                        performRepositoryGitOperation { await appState.mergeBranch(branch) }
                     }
                     Divider().padding(.vertical, 3)
                 }
                 branchAction("Pull", systemImage: "arrow.down.circle") {
                     closeBranchPopovers()
-                    Task { await appState.pullBranch(branch) }
+                    performRepositoryGitOperation { await appState.pullBranch(branch) }
                 }
                 .disabled(appState.isGitWriteOperationRunning)
                 .accessibilityIdentifier("RepoDesk.Branch.Pull")
                 branchAction("Push", systemImage: "arrow.up.circle") {
                     closeBranchPopovers()
-                    Task { await appState.pushBranch(branch) }
+                    performRepositoryGitOperation { await appState.pushBranch(branch) }
                 }
                 branchAction("Rename", systemImage: "pencil") {
                     closeBranchPopovers()
@@ -914,8 +972,8 @@ struct RootView: View {
 
     private var mergeConflictPresented: Binding<Bool> {
         Binding(
-            get: { appState.mergeSourceBranch != nil },
-            set: { _ in }
+            get: { showsMergeConflictResolver && appState.mergeSourceBranch != nil },
+            set: { showsMergeConflictResolver = $0 }
         )
     }
 

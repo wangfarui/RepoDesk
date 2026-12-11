@@ -66,20 +66,24 @@ struct OpenFileTab: Equatable, Identifiable, Sendable {
 
 private actor RepositoryRefreshLimiter {
     private var availableSlots: Int
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private struct Waiter {
+        let foreground: Bool
+        let continuation: CheckedContinuation<Void, Never>
+    }
+    private var waiters: [Waiter] = []
 
     init(limit: Int) {
         precondition(limit > 0)
         availableSlots = limit
     }
 
-    func acquire() async {
+    func acquire(foreground: Bool = false) async {
         if availableSlots > 0 {
             availableSlots -= 1
             return
         }
         await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+            waiters.append(Waiter(foreground: foreground, continuation: continuation))
         }
     }
 
@@ -87,8 +91,32 @@ private actor RepositoryRefreshLimiter {
         if waiters.isEmpty {
             availableSlots += 1
         } else {
-            waiters.removeFirst().resume()
+            let next = waiters.firstIndex(where: { $0.foreground }) ?? 0
+            waiters.remove(at: next).continuation.resume()
         }
+    }
+}
+
+/// Execution and feedback belong to the repository that started the operation.
+@MainActor
+@Observable
+private final class RepositoryGitOperationState {
+    var commitExecutionState: GitCommitExecutionState = .idle
+    var gitRemoteOperationState: GitRemoteOperationState = .idle
+    var isSwitchingBranch: Bool = false
+    var branchSwitchErrorMessage: String? = nil
+    var isPerformingBranchOperation: Bool = false
+    var branchOperationErrorMessage: String? = nil
+    var branchOperationStatusMessage: String? = nil
+    var conflictFiles: [GitConflictFile] = []
+    var resolvedConflictFiles: [GitConflictFile] = []
+    var mergeSourceBranch: String? = nil
+    var isResolvingMergeConflict: Bool = false
+
+    var blocksOperations: Bool {
+        commitExecutionState.isRunning || gitRemoteOperationState.blocksGitOperations
+            || isSwitchingBranch || isPerformingBranchOperation || isResolvingMergeConflict
+            || mergeSourceBranch != nil
     }
 }
 
@@ -96,6 +124,33 @@ private actor RepositoryRefreshLimiter {
 @Observable
 final class AppState {
     static let directorySubtreeEntryLimit = 1_000
+
+    private var repositoryGitOperations: [RegisteredRepository.ID: RepositoryGitOperationState] = [:]
+
+    var gitOperationRepositoryID: RegisteredRepository.ID? {
+        isWorkspaceContext ? changesRepositoryScopeID : selectedRepositoryID
+    }
+
+    private func gitOperations(for repositoryID: RegisteredRepository.ID) -> RepositoryGitOperationState {
+        if let state = repositoryGitOperations[repositoryID] { return state }
+        let state = RepositoryGitOperationState()
+        repositoryGitOperations[repositoryID] = state
+        return state
+    }
+
+    private var visibleGitOperationState: RepositoryGitOperationState {
+        gitOperationRepositoryID.flatMap { repositoryGitOperations[$0] } ?? .init()
+    }
+
+    func isGitWriteOperationRunning(repositoryID: RegisteredRepository.ID) -> Bool {
+        repositoryGitOperations[repositoryID]?.blocksOperations == true
+    }
+
+    // Workspace lifecycle changes discard all repository contexts; keep these
+    // guarded while an operation is active, including in a background repository.
+    var hasActiveGitOperations: Bool {
+        repositoryGitOperations.values.contains { $0.blocksOperations }
+    }
 
     var workspace: WorkspaceSummary?
     var repositories: [RegisteredRepository]
@@ -126,22 +181,88 @@ final class AppState {
     var changesGrouping: GitChangesGrouping = .directory
     var commitMessageDrafts: [RegisteredRepository.ID: String] = [:]
     var excludedCommitChanges: [RegisteredRepository.ID: Set<GitChangeSelection>] = [:]
-    var commitExecutionState: GitCommitExecutionState = .idle
-    var gitRemoteOperationState: GitRemoteOperationState = .idle
+    var commitExecutionState: GitCommitExecutionState {
+        get { visibleGitOperationState.commitExecutionState }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).commitExecutionState = newValue
+        }
+    }
+    var gitRemoteOperationState: GitRemoteOperationState {
+        get { visibleGitOperationState.gitRemoteOperationState }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).gitRemoteOperationState = newValue
+        }
+    }
     var gitStashes: [GitStash] = []
     var stashesErrorMessage: String?
-    var isSwitchingBranch = false
-    var branchSwitchErrorMessage: String?
-    var isPerformingBranchOperation = false
-    var branchOperationErrorMessage: String?
-    var branchOperationStatusMessage: String?
+    var isSwitchingBranch: Bool {
+        get { visibleGitOperationState.isSwitchingBranch }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).isSwitchingBranch = newValue
+        }
+    }
+    var branchSwitchErrorMessage: String? {
+        get { visibleGitOperationState.branchSwitchErrorMessage }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).branchSwitchErrorMessage = newValue
+        }
+    }
+    var isPerformingBranchOperation: Bool {
+        get { visibleGitOperationState.isPerformingBranchOperation }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).isPerformingBranchOperation = newValue
+        }
+    }
+    var branchOperationErrorMessage: String? {
+        get { visibleGitOperationState.branchOperationErrorMessage }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).branchOperationErrorMessage = newValue
+        }
+    }
+    var branchOperationStatusMessage: String? {
+        get { visibleGitOperationState.branchOperationStatusMessage }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).branchOperationStatusMessage = newValue
+        }
+    }
     @ObservationIgnored private var branchComparisonWindow = GitDiffWindowController(frameAutosaveName: "RepoDesk.BranchComparison")
     private(set) var branchComparisonSession: BranchComparisonSession?
-    var conflictFiles: [GitConflictFile] = []
+    var conflictFiles: [GitConflictFile] {
+        get { visibleGitOperationState.conflictFiles }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).conflictFiles = newValue
+        }
+    }
     /// Files staged as resolved during the current merge, retained for review/revert.
-    var resolvedConflictFiles: [GitConflictFile] = []
-    var mergeSourceBranch: String?
-    var isResolvingMergeConflict = false
+    var resolvedConflictFiles: [GitConflictFile] {
+        get { visibleGitOperationState.resolvedConflictFiles }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).resolvedConflictFiles = newValue
+        }
+    }
+    var mergeSourceBranch: String? {
+        get { visibleGitOperationState.mergeSourceBranch }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).mergeSourceBranch = newValue
+        }
+    }
+    var isResolvingMergeConflict: Bool {
+        get { visibleGitOperationState.isResolvingMergeConflict }
+        set {
+            guard let repositoryID = gitOperationRepositoryID else { return }
+            gitOperations(for: repositoryID).isResolvingMergeConflict = newValue
+        }
+    }
     var fileChildren: [URL: [WorkspaceFileEntry]] = [:]
     var expandedDirectoryURLs: Set<URL> = []
     var loadingDirectoryURLs: Set<URL> = []
@@ -298,6 +419,9 @@ final class AppState {
     private let diagnosticLogger: AppDiagnosticLogger
     private var repositoryDiscoveryID: UUID?
     private var diffRequestID: UUID?
+    @ObservationIgnored private var selectedDiffTask: Task<GitFileDiff, any Error>?
+    @ObservationIgnored private var fileDiffCache = GitFileDiffCache()
+
     private var documentRequestID: UUID?
     private var historyRequestID: UUID?
     @ObservationIgnored private var historyRefreshTask: Task<Void, Never>?
@@ -321,17 +445,31 @@ final class AppState {
     private let repositorySnapshotRetryDelays: [Duration]
     private var activeRepositoryRefreshIDs: Set<RegisteredRepository.ID> = []
     private var repositoryRefreshWaiters: [RegisteredRepository.ID: [CheckedContinuation<Void, Never>]] = [:]
-    @ObservationIgnored private var commitSuccessDismissTask: Task<Void, Never>?
     @ObservationIgnored private var pendingDocumentSaves: [URL: PendingDocumentSave] = [:]
     @ObservationIgnored private var documentSaveTasks: [URL: Task<Void, Never>] = [:]
     @ObservationIgnored private var windowStatePersistenceTask: Task<Void, Never>?
-    @ObservationIgnored private var gitRemoteOperationSuccessDismissTask: Task<Void, Never>?
     @ObservationIgnored private var javaLanguageEventTask: Task<Void, Never>?
     @ObservationIgnored private var javaSemanticTokensTask: Task<Void, Never>?
     @ObservationIgnored private var javaNavigationLoadingTask: Task<Void, Never>?
+    @ObservationIgnored private var javaNavigationTask: Task<Void, Never>?
+    @ObservationIgnored private var javaSymbolSearchTask: Task<Void, Never>?
+
     @ObservationIgnored private var javaWorkspaceMavenProjectsTask: Task<[JavaWorkspaceMavenProject], Never>?
     @ObservationIgnored private var javaWorkspaceMavenProjectsCacheKey: String?
     @ObservationIgnored private var javaNavigationOriginCache: [String: JavaNavigationTargetOrigin] = [:]
+    @ObservationIgnored private var resourcePressureMonitor: ResourcePressureMonitor?
+    @ObservationIgnored private var pendingWorkspaceBatch: WorkspaceChangeBatch?
+    @ObservationIgnored private var workspaceBatchTask: Task<Void, Never>?
+    @ObservationIgnored private var workspaceBatchGeneration = UUID()
+    @ObservationIgnored private var javaNotificationGeneration = UUID()
+    @ObservationIgnored private var activeFileSearchQuery = ""
+
+    @ObservationIgnored private var trackedGitlinks: [RegisteredRepository.ID: Set<String>] = [:]
+    @ObservationIgnored private var trackedGitlinkRevisions: [RegisteredRepository.ID: String] = [:]
+    @ObservationIgnored private var fileChildrenScopes: [URL: RepositoryFileScope] = [:]
+    @ObservationIgnored private var staleFileDirectories: Set<URL> = []
+    @ObservationIgnored private var javaFileNotificationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingJavaFileNotifications: Set<URL> = []
     @ObservationIgnored private var javaSemanticTokenCacheByFile: [URL: JavaSemanticTokenCacheEntry] = [:]
     @ObservationIgnored private var fileNavigationBackStack: [JavaNavigationHistoryEntry] = []
     @ObservationIgnored private var fileNavigationForwardStack: [JavaNavigationHistoryEntry] = []
@@ -453,6 +591,19 @@ final class AppState {
         }
         observeJavaLanguageEvents()
         reloadJavaWorkspaceConfiguration()
+        resourcePressureMonitor = ResourcePressureMonitor { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                fileDiffCache.invalidate()
+                javaSemanticTokenCacheByFile.removeAll()
+                fileChildren = fileChildren.filter { self.expandedDirectoryURLs.contains($0.key) || $0.key == self.visibleWorkspaceRootURL }
+                Task {
+                    await WorkspaceFileIndex.shared.releaseUnusedResources()
+                    await JavaWorkspaceNavigationFallback.releaseUnusedResources()
+                    await self.javaLanguageProvider.releaseUnusedResources()
+                }
+            }
+        }
     }
 
     var selectedRepository: RegisteredRepository? {
@@ -476,10 +627,7 @@ final class AppState {
     }
 
     var isGitWriteOperationRunning: Bool {
-        isCommittingChanges
-            || gitRemoteOperationState.blocksGitOperations
-            || isSwitchingBranch
-            || isPerformingBranchOperation
+        visibleGitOperationState.blocksOperations
     }
 
     var isCommittingChanges: Bool {
@@ -504,7 +652,7 @@ final class AppState {
 
     var canCommitChanges: Bool {
         guard let repositoryID = changesCommitRepositoryID,
-              !isGitWriteOperationRunning,
+              !isGitWriteOperationRunning(repositoryID: repositoryID),
               !changesCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return false
         }
@@ -585,10 +733,12 @@ final class AppState {
 
     func refreshCurrentRepository() async {
         guard let repository = selectedRepository else { return }
+        if let path = repositoryURL(for: repository)?.path { fileDiffCache.invalidate(repositoryPaths: [path]) }
         await refreshRepository(repository)
     }
 
     func refreshChangesScope() async {
+        fileDiffCache.invalidate()
         if isRepositoryContext {
             await refreshCurrentRepository()
             return
@@ -602,7 +752,8 @@ final class AppState {
     }
 
     func monitorCurrentRepository() async {
-        await refreshCurrentRepository()
+        guard let repository = selectedRepository else { return }
+        await refreshRepository(repository)
     }
 
     func monitorWorkspace() async {
@@ -618,42 +769,51 @@ final class AppState {
             for await batch in workspaceChangeMonitor.events(in: monitoredWorkspaceURL) {
                 guard !Task.isCancelled,
                       self.workspaceURL?.standardizedFileURL == monitoredWorkspaceURL else { return }
-                let traceID = String(UUID().uuidString.prefix(8))
-                let tracesBatch = batch.changedURLs.count >= 100
-                    || batch.requiresFullRescan
-                    || batch.monitoringError != nil
-                if tracesBatch {
-                    await diagnosticLogger.record(
-                        "workspace-batch begin id=\(traceID) events=\(batch.changedURLs.count) "
-                            + "fullRescan=\(batch.requiresFullRescan) section=\(selectedSection.rawValue)"
-                    )
-                }
-                let clock = ContinuousClock()
-                let startedAt = clock.now
-                await applyWorkspaceChanges(
-                    batch,
-                    workspaceURL: monitoredWorkspaceURL,
-                    traceID: tracesBatch ? traceID : nil
-                )
-                let duration = startedAt.duration(to: clock.now)
-                let seconds = Double(duration.components.seconds)
-                    + Double(duration.components.attoseconds) / 1_000_000_000_000_000_000
-                if tracesBatch || seconds >= 0.25 {
-                    await diagnosticLogger.record(
-                        "workspace-batch end id=\(traceID) duration=\(seconds)s "
-                            + "events=\(batch.changedURLs.count)"
-                    )
-                }
+                enqueueWorkspaceBatch(batch, workspaceURL: monitoredWorkspaceURL)
                 if batch.monitoringError != nil {
                     shouldRetry = true
                     break
                 }
             }
+            await workspaceBatchTask?.value
             guard shouldRetry else { return }
             do {
                 try await Task.sleep(for: .seconds(2))
             } catch {
                 return
+            }
+        }
+    }
+
+    private func enqueueWorkspaceBatch(_ batch: WorkspaceChangeBatch, workspaceURL: URL) {
+        if let pending = pendingWorkspaceBatch {
+            pendingWorkspaceBatch = WorkspaceChangeBatch(changedURLs: pending.changedURLs.union(batch.changedURLs),
+                requiresFullRescan: pending.requiresFullRescan || batch.requiresFullRescan,
+                monitoringError: batch.monitoringError ?? pending.monitoringError)
+        } else {
+            pendingWorkspaceBatch = batch
+        }
+        guard workspaceBatchTask == nil else { return }
+        let generation = UUID()
+        workspaceBatchGeneration = generation
+        workspaceBatchTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if workspaceBatchGeneration == generation { workspaceBatchTask = nil } }
+            while !Task.isCancelled, self.workspaceURL?.standardizedFileURL == workspaceURL,
+                  let next = pendingWorkspaceBatch {
+                pendingWorkspaceBatch = nil
+                let start = ContinuousClock.now
+                let traceID = String(UUID().uuidString.prefix(8))
+                await diagnosticLogger.record("workspace-batch begin id=\(traceID) events=\(next.changedURLs.count) fullRescan=\(next.requiresFullRescan) section=\(selectedSection.rawValue)")
+                if next.monitoringError != nil, !next.changedURLs.isEmpty || next.requiresFullRescan {
+                    let changes = WorkspaceChangeBatch(changedURLs: next.changedURLs,
+                        requiresFullRescan: next.requiresFullRescan, monitoringError: nil)
+                    await applyWorkspaceChanges(changes, workspaceURL: workspaceURL, traceID: traceID)
+                }
+                await applyWorkspaceChanges(next, workspaceURL: workspaceURL, traceID: traceID)
+                let duration = start.duration(to: .now)
+                let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+                await diagnosticLogger.record("workspace-batch end id=\(traceID) duration=\(seconds)s events=\(next.changedURLs.count)")
             }
         }
     }
@@ -686,6 +846,7 @@ final class AppState {
     }
 
     func refreshAllRepositories() async {
+        fileDiffCache.invalidate()
         await refreshRepositories(repositories)
         lastRefreshed = .now
     }
@@ -698,8 +859,10 @@ final class AppState {
     }
 
     private func refreshRepositories(_ repositories: [RegisteredRepository]) async {
+        let foreground = isRepositoryContext ? repositories.first(where: { $0.id == selectedRepositoryID }) : nil
+        if let foreground { await refreshRepository(foreground) }
         await withTaskGroup(of: Void.self) { group in
-            for repository in repositories {
+            for repository in repositories where repository.id != foreground?.id {
                 group.addTask { [weak self] in
                     await self?.refreshRepository(repository)
                 }
@@ -708,18 +871,32 @@ final class AppState {
     }
 
     func chooseWorkspace() {
-        guard !isGitWriteOperationRunning else { return }
+        guard !hasActiveGitOperations else { return }
         guard let url = workspacePicker.chooseWorkspace() else { return }
         requestOpenWorkspace(at: url)
     }
 
     func openWorkspace(at url: URL) {
-        guard !isGitWriteOperationRunning else { return }
+        guard !hasActiveGitOperations else { return }
         persistWindowState()
         discardLastDeletedFileSession()
         mavenQueue.reset()
         sessionMavenRuns.removeAll()
         repositoryRefreshContextID = UUID()
+        workspaceBatchTask?.cancel()
+        workspaceBatchGeneration = UUID()
+        workspaceBatchTask = nil
+        pendingWorkspaceBatch = nil
+        javaFileNotificationTask?.cancel()
+        javaNotificationGeneration = UUID()
+        javaFileNotificationTask = nil
+        pendingJavaFileNotifications.removeAll()
+        selectedDiffTask?.cancel()
+        fileDiffCache.invalidate()
+        trackedGitlinks.removeAll()
+        trackedGitlinkRevisions.removeAll()
+        fileChildrenScopes.removeAll()
+        staleFileDirectories.removeAll()
         workspaceStore.rememberWorkspace(url)
         recentWorkspaces = workspaceStore.recentWorkspaces()
         workspace = WorkspaceSummary(url: url)
@@ -787,8 +964,7 @@ final class AppState {
         rememberedMavenSelections = [:]
         commitMessageDrafts = [:]
         excludedCommitChanges = [:]
-        clearCommitExecutionState()
-        clearGitRemoteOperationState()
+        repositoryGitOperations = [:]
         isSwitchingBranch = false
         branchSwitchErrorMessage = nil
         isPerformingBranchOperation = false
@@ -819,7 +995,7 @@ final class AppState {
     }
 
     func openRecentWorkspace(_ recentWorkspace: RecentWorkspace) {
-        guard !isGitWriteOperationRunning else { return }
+        guard !hasActiveGitOperations else { return }
         requestOpenWorkspace(at: workspaceStore.resolve(recentWorkspace))
     }
 
@@ -829,7 +1005,7 @@ final class AppState {
     }
 
     func closeWorkspace() {
-        guard !isGitWriteOperationRunning else { return }
+        guard !hasActiveGitOperations else { return }
         if hasUnsavedDocumentChanges {
             showsDiscardAndCloseWorkspaceConfirmation = true
             return
@@ -861,6 +1037,7 @@ final class AppState {
     }
 
     private func performCloseWorkspace() {
+        guard !hasActiveGitOperations else { return }
         persistWindowState()
         discardLastDeletedFileSession()
         if runningTaskID != nil {
@@ -869,6 +1046,22 @@ final class AppState {
         mavenQueue.reset()
         sessionMavenRuns.removeAll()
         repositoryRefreshContextID = UUID()
+        workspaceBatchTask?.cancel()
+        workspaceBatchGeneration = UUID()
+        workspaceBatchTask = nil
+        pendingWorkspaceBatch = nil
+        javaFileNotificationTask?.cancel()
+        javaNotificationGeneration = UUID()
+        javaFileNotificationTask = nil
+        pendingJavaFileNotifications.removeAll()
+        javaNavigationTask?.cancel()
+        javaSymbolSearchTask?.cancel()
+        selectedDiffTask?.cancel()
+        fileDiffCache.invalidate()
+        fileChildrenScopes.removeAll()
+        staleFileDirectories.removeAll()
+        trackedGitlinks.removeAll()
+        trackedGitlinkRevisions.removeAll()
         workspace = nil
         repositories = []
         repositoryDiscoverySettings = .default
@@ -917,8 +1110,7 @@ final class AppState {
         rememberedMavenSelections = [:]
         commitMessageDrafts = [:]
         excludedCommitChanges = [:]
-        clearCommitExecutionState()
-        clearGitRemoteOperationState()
+        repositoryGitOperations = [:]
         isSwitchingBranch = false
         branchSwitchErrorMessage = nil
         isPerformingBranchOperation = false
@@ -1062,7 +1254,6 @@ final class AppState {
         stashesErrorMessage = nil
         branchesRequestID = nil
         isLoadingBranches = false
-        branchSwitchErrorMessage = nil
         selectedCommitHash = nil
         selectedCommitDetail = nil
         selectedCommitFile = nil
@@ -1071,12 +1262,7 @@ final class AppState {
         mergeCommitFileDiff = nil
         historyErrorMessage = nil
         branchesErrorMessage = nil
-        branchOperationErrorMessage = nil
-        branchOperationStatusMessage = nil
         dismissBranchComparison()
-        conflictFiles = []
-        resolvedConflictFiles = []
-        mergeSourceBranch = nil
         historyAuthorsErrorMessage = nil
         historyCurrentUserName = nil
         historyCurrentUserErrorMessage = nil
@@ -1088,16 +1274,6 @@ final class AppState {
         selectedCommitHash = rememberedCommitHashes[id]
         persistRepositoryState()
         persistWindowState()
-        Task { await javaLanguageProvider.prioritize(repositoryID: id) }
-        if let repositoryURL = selectedRepository.flatMap(repositoryURL(for:)) {
-            let workspaceURL = self.workspaceURL
-            let repositories = self.repositories
-            Task {
-                await JavaWorkspaceNavigationFallback.prepareMethodCallers(
-                    fileURL: repositoryURL, workspaceURL: workspaceURL, repositories: repositories
-                )
-            }
-        }
         loadTaskCatalog()
     }
 
@@ -1116,6 +1292,8 @@ final class AppState {
         }
         if contextChanged {
             restoreFileTabsForCurrentContext()
+            trimFileTreesToCurrentScope()
+            Task { await reloadExpandedFileDirectories() }
         }
         persistWindowState()
     }
@@ -1137,6 +1315,8 @@ final class AppState {
         }
         if contextChanged {
             restoreFileTabsForCurrentContext()
+            trimFileTreesToCurrentScope()
+            Task { await reloadExpandedFileDirectories() }
         }
         persistWindowState()
     }
@@ -1156,7 +1336,6 @@ final class AppState {
             return
         }
         changesRepositoryScopeID = repositoryID
-        clearCommitExecutionState()
         if let selectedChangeRepositoryID,
            repositoryID != nil,
            repositoryID != selectedChangeRepositoryID {
@@ -1193,7 +1372,6 @@ final class AppState {
     func updateChangesCommitMessage(_ message: String) {
         guard let repositoryID = changesCommitRepositoryID else { return }
         commitMessageDrafts[repositoryID] = message
-        clearCommitExecutionState()
     }
 
     func includedCommitChanges(repositoryID: RegisteredRepository.ID) -> [GitChangeSelection] {
@@ -1219,12 +1397,11 @@ final class AppState {
             excluded.formUnion(selections)
         }
         excludedCommitChanges[repositoryID] = excluded
-        clearCommitExecutionState()
     }
 
     func commitChanges(andPush: Bool) async {
-        guard !isGitWriteOperationRunning,
-              let repository = changesCommitRepository,
+        guard let repository = changesCommitRepository,
+              !isGitWriteOperationRunning(repositoryID: repository.id),
               let repositoryURL = repositoryURL(for: repository) else { return }
         let repositoryID = repository.id
         let changes = includedCommitChanges(repositoryID: repositoryID)
@@ -1388,7 +1565,7 @@ final class AppState {
         shouldPush: Bool
     ) -> GitCommitExecutionContext {
         let branch = repositorySnapshots[repository.id]?.branch ?? "当前分支"
-        let pushTarget = branches.first {
+        let pushTarget = (repository.id == selectedRepositoryID ? branches : []).first {
             !$0.isRemote && ($0.isCurrent || $0.name == branch)
         }?.upstream ?? branch
         return GitCommitExecutionContext(
@@ -1402,27 +1579,20 @@ final class AppState {
     }
 
     private func setCommitExecutionState(_ state: GitCommitExecutionState) {
-        commitSuccessDismissTask?.cancel()
-        commitSuccessDismissTask = nil
-        commitExecutionState = state
-        guard case .succeeded(let result) = state else { return }
-        commitSuccessDismissTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(6))
-            } catch {
-                return
-            }
-            guard let self,
-                  commitExecutionState == .succeeded(result) else { return }
-            commitExecutionState = .idle
-            commitSuccessDismissTask = nil
+        guard let repositoryID = state.context?.repositoryID else { return }
+        gitOperations(for: repositoryID).commitExecutionState = state
+        if state.isRunning {
+            gitOperations(for: repositoryID).branchSwitchErrorMessage = nil
+            gitOperations(for: repositoryID).gitRemoteOperationState = .idle
+            gitOperations(for: repositoryID).branchOperationStatusMessage = nil
+            gitOperations(for: repositoryID).branchOperationErrorMessage = nil
         }
     }
 
-    private func clearCommitExecutionState() {
-        commitSuccessDismissTask?.cancel()
-        commitSuccessDismissTask = nil
-        commitExecutionState = .idle
+    private func clearCommitExecutionState(repositoryID: RegisteredRepository.ID? = nil) {
+        guard let repositoryID = repositoryID ?? gitOperationRepositoryID,
+              repositoryGitOperations[repositoryID]?.commitExecutionState.isRunning != true else { return }
+        gitOperations(for: repositoryID).commitExecutionState = .idle
     }
 
     @discardableResult
@@ -1434,9 +1604,11 @@ final class AppState {
         if branch.isCurrent { return true }
 
         let repositoryID = repository.id
-        isSwitchingBranch = true
-        branchSwitchErrorMessage = nil
-        defer { isSwitchingBranch = false }
+        beginBranchOperation(repositoryID: repositoryID)
+        gitOperations(for: repositoryID).branchOperationStatusMessage = nil
+        gitOperations(for: repositoryID).isSwitchingBranch = true
+        gitOperations(for: repositoryID).branchSwitchErrorMessage = nil
+        defer { gitOperations(for: repositoryID).isSwitchingBranch = false }
 
         do {
             try await gitRepositoryOperator.switchBranch(
@@ -1444,20 +1616,25 @@ final class AppState {
                 branch: branch
             )
         } catch {
-            branchSwitchErrorMessage = error.localizedDescription
+            gitOperations(for: repositoryID).branchSwitchErrorMessage = error.localizedDescription
             return false
         }
 
-        await javaLanguageProvider.notifyFilesChanged([repositoryURL])
-
-        guard selectedRepositoryID == repositoryID else {
-            await refreshRepository(repository)
-            return true
+        gitOperations(for: repositoryID).branchOperationStatusMessage = "已切换到 \(branch.name)。"
+        // A checkout changes files as well as refs. Refresh only the original
+        // repository's cached tree and document, even after navigating elsewhere.
+        if let workspaceURL {
+            let batch = WorkspaceChangeBatch(
+                changedURLs: [repositoryURL], requiresFullRescan: false, monitoringError: nil
+            )
+            await refreshLoadedDirectories(for: batch, workspaceURL: workspaceURL, refreshInactive: true)
+            markMavenProjectRevisions(for: batch)
         }
-        await refreshWorkspaceConsistency()
-        if selectedSection != .history {
-            await loadBranches()
+        if let selectedFileURL,
+           WorkspaceTreeRefreshPlanner.isSameOrDescendant(selectedFileURL, of: repositoryURL) {
+            await reloadSelectedFileIfChanged(force: true)
         }
+        await refreshAfterGitRemoteOperation(repository)
         return true
     }
 
@@ -1479,8 +1656,10 @@ final class AppState {
         await performGitRemoteOperation(kind, repository: repository)
     }
 
-    func pushPreparation(targetRemoteBranch: String?) async throws -> GitPushPreparation {
-        guard let repositoryURL = activeRepositoryURL else {
+    func pushPreparation(targetRemoteBranch: String?, repositoryID: RegisteredRepository.ID? = nil) async throws -> GitPushPreparation {
+        guard let repositoryID = repositoryID ?? selectedRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }),
+              let repositoryURL = repositoryURL(for: repository) else {
             throw GitRepositoryError.pushPreparationUnavailable
         }
         return try await gitRepositoryReader.pushPreparation(
@@ -1489,8 +1668,10 @@ final class AppState {
         )
     }
 
-    func pushCommitRange(_ commits: [GitCommitSummary]) async throws -> GitPushCommitRange {
-        guard let repositoryURL = activeRepositoryURL else {
+    func pushCommitRange(_ commits: [GitCommitSummary], repositoryID: RegisteredRepository.ID? = nil) async throws -> GitPushCommitRange {
+        guard let repositoryID = repositoryID ?? selectedRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }),
+              let repositoryURL = repositoryURL(for: repository) else {
             throw GitRepositoryError.pushPreparationUnavailable
         }
         return try await gitRepositoryReader.pushCommitRange(
@@ -1501,9 +1682,12 @@ final class AppState {
 
     func pushFileDiff(
         range: GitPushCommitRange,
-        file: GitCommitFile
+        file: GitCommitFile,
+        repositoryID: RegisteredRepository.ID? = nil
     ) async throws -> GitFileDiff {
-        guard let repositoryURL = activeRepositoryURL else {
+        guard let repositoryID = repositoryID ?? selectedRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }),
+              let repositoryURL = repositoryURL(for: repository) else {
             throw GitRepositoryError.pushPreparationUnavailable
         }
         let target: GitDiffTarget
@@ -1523,10 +1707,9 @@ final class AppState {
         )
     }
 
-    func push(_ preparation: GitPushPreparation) async -> Bool {
-        guard !isGitWriteOperationRunning,
-              isRepositoryContext,
-              let repository = selectedRepository else { return false }
+    func push(_ preparation: GitPushPreparation, repositoryID: RegisteredRepository.ID? = nil) async -> Bool {
+        guard let repositoryID = repositoryID ?? selectedRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }) else { return false }
         return await performPreparedPush(preparation, repository: repository)
     }
 
@@ -1603,27 +1786,31 @@ final class AppState {
     }
 
     func mergeBranch(_ branch: GitBranch) async {
-        guard let repositoryURL = activeRepositoryURL else { return }
-        isPerformingBranchOperation = true
-        branchOperationErrorMessage = nil
-        branchOperationStatusMessage = nil
-        defer { isPerformingBranchOperation = false }
+        guard let repository = selectedRepository,
+              !isGitWriteOperationRunning(repositoryID: repository.id),
+              let repositoryURL = repositoryURL(for: repository) else { return }
+        let repositoryID = repository.id
+        beginBranchOperation(repositoryID: repositoryID)
+        gitOperations(for: repositoryID).isPerformingBranchOperation = true
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        gitOperations(for: repositoryID).branchOperationStatusMessage = nil
+        defer { gitOperations(for: repositoryID).isPerformingBranchOperation = false }
         do {
             let outcome = try await gitRepositoryOperator.mergeBranch(repositoryURL: repositoryURL, branch: branch)
-            branchOperationStatusMessage = outcome == .upToDate
+            gitOperations(for: repositoryID).branchOperationStatusMessage = outcome == .upToDate
                 ? "当前分支已包含该分支的最新代码，无需合并。"
                 : "Merge 成功。"
-            await refreshAfterBranchOperation()
+            await refreshAfterGitRemoteOperation(repository)
         } catch {
             let files = (try? await gitRepositoryOperator.conflictFiles(repositoryURL: repositoryURL)) ?? []
             if files.isEmpty {
-                branchOperationErrorMessage = error.localizedDescription
+                gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
             } else {
-                conflictFiles = files
-                resolvedConflictFiles = []
-                mergeSourceBranch = branch.name
+                gitOperations(for: repositoryID).conflictFiles = files
+                gitOperations(for: repositoryID).resolvedConflictFiles = []
+                gitOperations(for: repositoryID).mergeSourceBranch = branch.name
             }
-            await refreshAfterBranchOperation()
+            await refreshAfterGitRemoteOperation(repository)
         }
     }
 
@@ -1667,18 +1854,20 @@ final class AppState {
     }
 
     @discardableResult
-    func resolveConflict(path: String, result: String, resultData: Data? = nil, document: GitThreeWayMergeDocument? = nil, deletesResult: Bool = false) async -> Bool {
-        guard let file = (conflictFiles + resolvedConflictFiles).first(where: { $0.path == path }),
-              let repositoryURL = activeRepositoryURL,
-              !isResolvingMergeConflict else { return false }
+    func resolveConflict(path: String, result: String, resultData: Data? = nil, document: GitThreeWayMergeDocument? = nil, deletesResult: Bool = false, repositoryID explicitRepositoryID: RegisteredRepository.ID? = nil) async -> Bool {
+        guard let repositoryID = explicitRepositoryID ?? gitOperationRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }) else { return false }
+        guard let file = (gitOperations(for: repositoryID).conflictFiles + gitOperations(for: repositoryID).resolvedConflictFiles).first(where: { $0.path == path }),
+              let repositoryURL = repositoryURL(for: repository),
+              !gitOperations(for: repositoryID).isResolvingMergeConflict else { return false }
         guard file.isBinary || GitConflictParser.blocks(in: result).isEmpty else {
-            branchOperationErrorMessage = "合并结果中仍包含未解决的冲突标记。"
+            gitOperations(for: repositoryID).branchOperationErrorMessage = "合并结果中仍包含未解决的冲突标记。"
             return false
         }
 
-        isResolvingMergeConflict = true
-        branchOperationErrorMessage = nil
-        defer { isResolvingMergeConflict = false }
+        gitOperations(for: repositoryID).isResolvingMergeConflict = true
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        defer { gitOperations(for: repositoryID).isResolvingMergeConflict = false }
 
         var resolvedFile = file
         resolvedFile.result = result
@@ -1688,34 +1877,36 @@ final class AppState {
         resolvedFile.deletesResult = deletesResult
         do {
             try await gitRepositoryOperator.resolveConflict(repositoryURL: repositoryURL, file: resolvedFile)
-            conflictFiles.removeAll { $0.path == path }
-            resolvedConflictFiles.removeAll { $0.path == path }
-            resolvedConflictFiles.append(resolvedFile)
-            await reloadMergeSession()
-            if conflictFiles.isEmpty, mergeSourceBranch != nil {
-                isResolvingMergeConflict = false
-                await continueMerge()
-                return mergeSourceBranch == nil
+            gitOperations(for: repositoryID).conflictFiles.removeAll { $0.path == path }
+            gitOperations(for: repositoryID).resolvedConflictFiles.removeAll { $0.path == path }
+            gitOperations(for: repositoryID).resolvedConflictFiles.append(resolvedFile)
+            await reloadMergeSession(repositoryURL: repositoryURL)
+            if gitOperations(for: repositoryID).conflictFiles.isEmpty, gitOperations(for: repositoryID).mergeSourceBranch != nil {
+                gitOperations(for: repositoryID).isResolvingMergeConflict = false
+                await continueMerge(repositoryID: repositoryID)
+                return gitOperations(for: repositoryID).mergeSourceBranch == nil
             }
             return true
         } catch {
-            branchOperationErrorMessage = error.localizedDescription
+            gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
             return false
         }
     }
 
     @discardableResult
-    func saveConflictProgress(path: String, result: String, document: GitThreeWayMergeDocument? = nil) async -> Bool {
-        if resolvedConflictFiles.contains(where: { $0.path == path }) {
-            guard await revertConflictResolution(path: path) else { return false }
+    func saveConflictProgress(path: String, result: String, document: GitThreeWayMergeDocument? = nil, repositoryID explicitRepositoryID: RegisteredRepository.ID? = nil) async -> Bool {
+        guard let repositoryID = explicitRepositoryID ?? gitOperationRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }) else { return false }
+        if gitOperations(for: repositoryID).resolvedConflictFiles.contains(where: { $0.path == path }) {
+            guard await revertConflictResolution(path: path, repositoryID: repositoryID) else { return false }
         }
-        guard let fileIndex = conflictFiles.firstIndex(where: { $0.path == path }),
-              let repositoryURL = activeRepositoryURL,
-              !isResolvingMergeConflict else { return false }
-        isResolvingMergeConflict = true
-        branchOperationErrorMessage = nil
-        defer { isResolvingMergeConflict = false }
-        var savedFile = conflictFiles[fileIndex]
+        guard let fileIndex = gitOperations(for: repositoryID).conflictFiles.firstIndex(where: { $0.path == path }),
+              let repositoryURL = repositoryURL(for: repository),
+              !gitOperations(for: repositoryID).isResolvingMergeConflict else { return false }
+        gitOperations(for: repositoryID).isResolvingMergeConflict = true
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        defer { gitOperations(for: repositoryID).isResolvingMergeConflict = false }
+        var savedFile = gitOperations(for: repositoryID).conflictFiles[fileIndex]
         savedFile.result = result
         savedFile.mergeDocument = document
         do {
@@ -1724,74 +1915,79 @@ final class AppState {
                 file: savedFile
             )
             savedFile.expectedWorktreeData = Data(result.utf8)
-            conflictFiles[fileIndex] = savedFile
+            gitOperations(for: repositoryID).conflictFiles[fileIndex] = savedFile
             return true
         } catch {
-            branchOperationErrorMessage = error.localizedDescription
+            gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
             return false
         }
     }
 
     @discardableResult
-    func revertConflictResolution(path: String) async -> Bool {
-        guard let resolvedIndex = resolvedConflictFiles.firstIndex(where: { $0.path == path }),
-              let repositoryURL = activeRepositoryURL,
-              !isResolvingMergeConflict else { return false }
-        isResolvingMergeConflict = true
-        branchOperationErrorMessage = nil
-        defer { isResolvingMergeConflict = false }
-        var file = resolvedConflictFiles[resolvedIndex]
+    func revertConflictResolution(path: String, repositoryID explicitRepositoryID: RegisteredRepository.ID? = nil) async -> Bool {
+        guard let repositoryID = explicitRepositoryID ?? gitOperationRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }) else { return false }
+        guard let resolvedIndex = gitOperations(for: repositoryID).resolvedConflictFiles.firstIndex(where: { $0.path == path }),
+              let repositoryURL = repositoryURL(for: repository),
+              !gitOperations(for: repositoryID).isResolvingMergeConflict else { return false }
+        gitOperations(for: repositoryID).isResolvingMergeConflict = true
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        defer { gitOperations(for: repositoryID).isResolvingMergeConflict = false }
+        var file = gitOperations(for: repositoryID).resolvedConflictFiles[resolvedIndex]
         file.isResolved = false
         do {
             try await gitRepositoryOperator.restoreConflictProgress(
                 repositoryURL: repositoryURL,
                 file: file
             )
-            resolvedConflictFiles.remove(at: resolvedIndex)
+            gitOperations(for: repositoryID).resolvedConflictFiles.remove(at: resolvedIndex)
             if let restored = try await gitRepositoryOperator.conflictFiles(repositoryURL: repositoryURL).first(where: { $0.path == path }) {
-                conflictFiles.append(restored)
+                gitOperations(for: repositoryID).conflictFiles.append(restored)
             } else if !gitRepositoryOperator.supportsMergeSessions {
-                conflictFiles.append(file)
+                gitOperations(for: repositoryID).conflictFiles.append(file)
             } else {
                 throw GitRepositoryOperationError.commandFailed(operation: .resolveConflict, message: "未能恢复 Git index 冲突，请刷新检查。")
             }
-            conflictFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            gitOperations(for: repositoryID).conflictFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             return true
         } catch {
-            branchOperationErrorMessage = error.localizedDescription
+            gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
             return false
         }
     }
 
     @discardableResult
-    func acceptConflictFile(path: String, side: GitConflictSide) async -> Bool {
-        guard let file = (conflictFiles + resolvedConflictFiles).first(where: { $0.path == path }) else { return false }
+    func acceptConflictFile(path: String, side: GitConflictSide, repositoryID explicitRepositoryID: RegisteredRepository.ID? = nil) async -> Bool {
+        guard let repositoryID = explicitRepositoryID ?? gitOperationRepositoryID else { return false }
+        guard let file = (gitOperations(for: repositoryID).conflictFiles + gitOperations(for: repositoryID).resolvedConflictFiles).first(where: { $0.path == path }) else { return false }
         var selected = file
         selected.result = side == .ours ? file.ours : file.theirs
         selected.resultData = side == .ours ? file.oursData : file.theirsData
-        return await resolveConflict(path: path, result: selected.result, resultData: selected.resultData, deletesResult: side == .ours ? !file.hasOurs : !file.hasTheirs)
+        return await resolveConflict(path: path, result: selected.result, resultData: selected.resultData, deletesResult: side == .ours ? !file.hasOurs : !file.hasTheirs, repositoryID: repositoryID)
     }
 
     @discardableResult
-    func updateResolvedConflict(path: String, result: String) async -> Bool {
-        guard let index = resolvedConflictFiles.firstIndex(where: { $0.path == path }) else { return false }
+    func updateResolvedConflict(path: String, result: String, repositoryID explicitRepositoryID: RegisteredRepository.ID? = nil) async -> Bool {
+        guard let repositoryID = explicitRepositoryID ?? gitOperationRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }) else { return false }
+        guard let index = gitOperations(for: repositoryID).resolvedConflictFiles.firstIndex(where: { $0.path == path }) else { return false }
         guard GitConflictParser.blocks(in: result).isEmpty else {
-            let didRevert = await revertConflictResolution(path: path)
+            let didRevert = await revertConflictResolution(path: path, repositoryID: repositoryID)
             guard didRevert else { return false }
-            return await saveConflictProgress(path: path, result: result)
+            return await saveConflictProgress(path: path, result: result, repositoryID: repositoryID)
         }
-        guard let repositoryURL = activeRepositoryURL, !isResolvingMergeConflict else { return false }
-        isResolvingMergeConflict = true
-        branchOperationErrorMessage = nil
-        defer { isResolvingMergeConflict = false }
-        var file = resolvedConflictFiles[index]
+        guard let repositoryURL = repositoryURL(for: repository), !gitOperations(for: repositoryID).isResolvingMergeConflict else { return false }
+        gitOperations(for: repositoryID).isResolvingMergeConflict = true
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        defer { gitOperations(for: repositoryID).isResolvingMergeConflict = false }
+        var file = gitOperations(for: repositoryID).resolvedConflictFiles[index]
         file.result = result
         do {
             try await gitRepositoryOperator.resolveConflict(repositoryURL: repositoryURL, file: file)
-            resolvedConflictFiles[index] = file
+            gitOperations(for: repositoryID).resolvedConflictFiles[index] = file
             return true
         } catch {
-            branchOperationErrorMessage = error.localizedDescription
+            gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
             return false
         }
     }
@@ -1808,82 +2004,102 @@ final class AppState {
 
     func reloadMergeSession(repositoryURL explicitURL: URL? = nil) async {
         guard gitRepositoryOperator.supportsMergeSessions,
-              let repositoryURL = explicitURL ?? activeRepositoryURL else { return }
-        let repositoryID = selectedRepositoryID
+              let repositoryURL = explicitURL ?? repositories.first(where: { $0.id == gitOperationRepositoryID }).flatMap(repositoryURL(for:)),
+              let repository = repositories.first(where: {
+                  self.repositoryURL(for: $0)?.standardizedFileURL == repositoryURL.standardizedFileURL
+              }) else { return }
+        let repositoryID = repository.id
+        let refreshContextID = repositoryRefreshContextID
+        func isCurrentContext() -> Bool {
+            refreshContextID == repositoryRefreshContextID
+                && repositories.contains(where: { $0.id == repositoryID })
+                && self.repositoryURL(for: repository)?.standardizedFileURL == repositoryURL.standardizedFileURL
+        }
         do {
             let session = try await gitRepositoryOperator.mergeSession(repositoryURL: repositoryURL)
-            guard repositoryID == selectedRepositoryID,
-                  activeRepositoryURL?.standardizedFileURL == repositoryURL.standardizedFileURL else { return }
+            guard isCurrentContext() else { return }
             if let session {
-                conflictFiles = session.files.filter { !$0.isResolved }
-                resolvedConflictFiles = session.files.filter(\.isResolved)
-                if conflictFiles.isEmpty, !isResolvingMergeConflict, branchOperationErrorMessage == nil {
-                    mergeSourceBranch = nil
-                } else if mergeSourceBranch == nil { mergeSourceBranch = "MERGE_HEAD" }
+                gitOperations(for: repositoryID).conflictFiles = session.files.filter { !$0.isResolved }
+                gitOperations(for: repositoryID).resolvedConflictFiles = session.files.filter(\.isResolved)
+                if gitOperations(for: repositoryID).conflictFiles.isEmpty,
+                   !gitOperations(for: repositoryID).isResolvingMergeConflict,
+                   gitOperations(for: repositoryID).branchOperationErrorMessage == nil {
+                    gitOperations(for: repositoryID).mergeSourceBranch = nil
+                } else if gitOperations(for: repositoryID).mergeSourceBranch == nil {
+                    gitOperations(for: repositoryID).mergeSourceBranch = "MERGE_HEAD"
+                }
             } else {
-                conflictFiles = []
-                resolvedConflictFiles = []
-                mergeSourceBranch = nil
+                gitOperations(for: repositoryID).conflictFiles = []
+                gitOperations(for: repositoryID).resolvedConflictFiles = []
+                gitOperations(for: repositoryID).mergeSourceBranch = nil
             }
         } catch {
-            branchOperationErrorMessage = error.localizedDescription
+            guard isCurrentContext() else { return }
+            gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
         }
     }
 
-    func closeMergeConflictResolution() async {
-        guard mergeSourceBranch != nil else { return }
-        await abortMerge()
+    func closeMergeConflictResolution(repositoryID explicitRepositoryID: RegisteredRepository.ID? = nil) async {
+        guard let repositoryID = explicitRepositoryID ?? gitOperationRepositoryID,
+              gitOperations(for: repositoryID).mergeSourceBranch != nil else { return }
+        await abortMerge(repositoryID: repositoryID)
     }
 
-    func abortMerge() async {
-        guard let repositoryURL = activeRepositoryURL, !isResolvingMergeConflict else { return }
-        isResolvingMergeConflict = true
-        defer { isResolvingMergeConflict = false }
+    func abortMerge(repositoryID explicitRepositoryID: RegisteredRepository.ID? = nil) async {
+        guard let repositoryID = explicitRepositoryID ?? gitOperationRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }) else { return }
+        guard let repositoryURL = repositoryURL(for: repository), !gitOperations(for: repositoryID).isResolvingMergeConflict else { return }
+        gitOperations(for: repositoryID).isResolvingMergeConflict = true
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        defer { gitOperations(for: repositoryID).isResolvingMergeConflict = false }
         let remoteContext: GitRemoteOperationContext?
-        if case .requiresConflictResolution(let context, _) = gitRemoteOperationState {
+        if case .requiresConflictResolution(let context, _) = gitOperations(for: repositoryID).gitRemoteOperationState {
             remoteContext = context
         } else {
             remoteContext = nil
         }
         do {
             try await gitRepositoryOperator.abortMerge(repositoryURL: repositoryURL)
-            conflictFiles = []
-            resolvedConflictFiles = []
-            mergeSourceBranch = nil
+            gitOperations(for: repositoryID).conflictFiles = []
+            gitOperations(for: repositoryID).resolvedConflictFiles = []
+            gitOperations(for: repositoryID).mergeSourceBranch = nil
             if let remoteContext,
                let repository = repositories.first(where: { $0.id == remoteContext.repositoryID }) {
-                clearGitRemoteOperationState()
+                clearGitRemoteOperationState(repositoryID: repositoryID)
                 await refreshAfterGitRemoteOperation(repository)
             } else {
-                await refreshAfterBranchOperation()
+                await refreshAfterGitRemoteOperation(repository)
             }
         } catch {
-            branchOperationErrorMessage = error.localizedDescription
+            gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
         }
     }
 
-    func continueMerge() async {
-        guard conflictFiles.isEmpty,
-              let repositoryURL = activeRepositoryURL,
-              mergeSourceBranch != nil,
-              !isResolvingMergeConflict else { return }
-        isResolvingMergeConflict = true
-        defer { isResolvingMergeConflict = false }
+    func continueMerge(repositoryID explicitRepositoryID: RegisteredRepository.ID? = nil) async {
+        guard let repositoryID = explicitRepositoryID ?? gitOperationRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }) else { return }
+        guard gitOperations(for: repositoryID).conflictFiles.isEmpty,
+              let repositoryURL = repositoryURL(for: repository),
+              gitOperations(for: repositoryID).mergeSourceBranch != nil,
+              !gitOperations(for: repositoryID).isResolvingMergeConflict else { return }
+        gitOperations(for: repositoryID).isResolvingMergeConflict = true
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        defer { gitOperations(for: repositoryID).isResolvingMergeConflict = false }
         let remoteContext: GitRemoteOperationContext?
-        if case .requiresConflictResolution(let context, _) = gitRemoteOperationState {
+        if case .requiresConflictResolution(let context, _) = gitOperations(for: repositoryID).gitRemoteOperationState {
             remoteContext = context
         } else {
             remoteContext = nil
         }
         do {
             try await gitRepositoryOperator.continueMerge(repositoryURL: repositoryURL)
-            conflictFiles = []
-            resolvedConflictFiles = []
-            mergeSourceBranch = nil
+            gitOperations(for: repositoryID).conflictFiles = []
+            gitOperations(for: repositoryID).resolvedConflictFiles = []
+            gitOperations(for: repositoryID).mergeSourceBranch = nil
             if let remoteContext,
                let repository = repositories.first(where: { $0.id == remoteContext.repositoryID }) {
                 await refreshAfterGitRemoteOperation(repository)
-                guard case .requiresConflictResolution(let currentContext, _) = gitRemoteOperationState,
+                guard case .requiresConflictResolution(let currentContext, _) = gitOperations(for: repositoryID).gitRemoteOperationState,
                       currentContext == remoteContext else { return }
                 setGitRemoteOperationState(
                     .succeeded(
@@ -1891,11 +2107,11 @@ final class AppState {
                     )
                 )
             } else {
-                branchOperationStatusMessage = "Merge 完成。"
-                await refreshAfterBranchOperation()
+                gitOperations(for: repositoryID).branchOperationStatusMessage = "Merge 完成。"
+                await refreshAfterGitRemoteOperation(repository)
             }
         } catch {
-            branchOperationErrorMessage = error.localizedDescription
+            gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
         }
     }
 
@@ -1905,17 +2121,21 @@ final class AppState {
     }
 
     private func performBranchOperation(_ operation: (URL) async throws -> Void) async {
-        guard !isGitWriteOperationRunning, let repositoryURL = activeRepositoryURL else { return }
-        isPerformingBranchOperation = true
-        branchOperationErrorMessage = nil
-        branchOperationStatusMessage = nil
-        defer { isPerformingBranchOperation = false }
+        guard let repository = selectedRepository,
+              !isGitWriteOperationRunning(repositoryID: repository.id),
+              let repositoryURL = repositoryURL(for: repository) else { return }
+        let repositoryID = repository.id
+        beginBranchOperation(repositoryID: repositoryID)
+        gitOperations(for: repositoryID).isPerformingBranchOperation = true
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        gitOperations(for: repositoryID).branchOperationStatusMessage = nil
+        defer { gitOperations(for: repositoryID).isPerformingBranchOperation = false }
         do {
             try await operation(repositoryURL)
-            branchOperationStatusMessage = "Branch 操作成功。"
-            await refreshAfterBranchOperation()
+            gitOperations(for: repositoryID).branchOperationStatusMessage = "Branch 操作成功。"
+            await refreshAfterGitRemoteOperation(repository)
         } catch {
-            branchOperationErrorMessage = error.localizedDescription
+            gitOperations(for: repositoryID).branchOperationErrorMessage = error.localizedDescription
         }
     }
 
@@ -1924,7 +2144,7 @@ final class AppState {
         repository: RegisteredRepository,
         pullBranchName: String? = nil
     ) async {
-        guard !isGitWriteOperationRunning,
+        guard !isGitWriteOperationRunning(repositoryID: repository.id),
               let repositoryURL = repositoryURL(for: repository) else { return }
         let context: GitRemoteOperationContext
         if let pullBranchName {
@@ -1935,8 +2155,8 @@ final class AppState {
         } else {
             context = gitRemoteOperationContext(kind: kind, repository: repository)
         }
-        branchOperationErrorMessage = nil
-        branchOperationStatusMessage = nil
+        gitOperations(for: repository.id).branchOperationErrorMessage = nil
+        gitOperations(for: repository.id).branchOperationStatusMessage = nil
         setGitRemoteOperationState(.running(context))
         var pushOutcome: GitPushOutcome?
 
@@ -1958,7 +2178,7 @@ final class AppState {
                 return
             }
         } catch {
-            guard gitRemoteOperationState == .running(context) else { return }
+            guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
             let hasCurrentBranchConflict: Bool
             if case .pullCurrentBranchConflict = error as? GitRepositoryOperationError {
                 hasCurrentBranchConflict = true
@@ -1967,11 +2187,11 @@ final class AppState {
             }
             if kind == .pull && (pullBranchName == nil || hasCurrentBranchConflict) {
                 let files = (try? await gitRepositoryOperator.conflictFiles(repositoryURL: repositoryURL)) ?? []
-                guard gitRemoteOperationState == .running(context) else { return }
+                guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
                 if !files.isEmpty {
-                    conflictFiles = files
-                    resolvedConflictFiles = []
-                    mergeSourceBranch = "upstream"
+                    gitOperations(for: repository.id).conflictFiles = files
+                    gitOperations(for: repository.id).resolvedConflictFiles = []
+                    gitOperations(for: repository.id).mergeSourceBranch = "upstream"
                     setGitRemoteOperationState(
                         .requiresConflictResolution(context: context, fileCount: files.count)
                     )
@@ -1988,9 +2208,9 @@ final class AppState {
             return
         }
 
-        guard gitRemoteOperationState == .running(context) else { return }
+        guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
         await refreshAfterGitRemoteOperation(repository)
-        guard gitRemoteOperationState == .running(context) else { return }
+        guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
         if pushOutcome == .upToDate {
             setGitRemoteOperationState(.noChangesToPush(context))
         } else {
@@ -2004,7 +2224,7 @@ final class AppState {
         _ preparation: GitPushPreparation,
         repository: RegisteredRepository
     ) async -> Bool {
-        guard !isGitWriteOperationRunning,
+        guard !isGitWriteOperationRunning(repositoryID: repository.id),
               let repositoryURL = repositoryURL(for: repository) else { return false }
         let context = GitRemoteOperationContext(
             kind: .push,
@@ -2016,8 +2236,8 @@ final class AppState {
             pushSetsUpstream: preparation.setsUpstream,
             pushCreatesRemoteBranch: preparation.createsRemoteBranch
         )
-        branchOperationErrorMessage = nil
-        branchOperationStatusMessage = nil
+        gitOperations(for: repository.id).branchOperationErrorMessage = nil
+        gitOperations(for: repository.id).branchOperationStatusMessage = nil
         setGitRemoteOperationState(.running(context))
         let outcome: GitPushOutcome
         do {
@@ -2029,14 +2249,14 @@ final class AppState {
                 setUpstream: preparation.setsUpstream
             )
         } catch {
-            guard gitRemoteOperationState == .running(context) else { return false }
+            guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return false }
             setGitRemoteOperationState(.failed(context: context, message: error.localizedDescription))
             await refreshAfterGitRemoteOperation(repository)
             return false
         }
-        guard gitRemoteOperationState == .running(context) else { return false }
+        guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return false }
         await refreshAfterGitRemoteOperation(repository)
-        guard gitRemoteOperationState == .running(context) else { return false }
+        guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return false }
         if outcome == .upToDate && !preparation.createsRemoteBranch && !preparation.setsUpstream {
             setGitRemoteOperationState(.noChangesToPush(context))
         } else {
@@ -2053,7 +2273,7 @@ final class AppState {
         stash: GitStash?,
         message: String?
     ) async {
-        guard !isGitWriteOperationRunning,
+        guard !isGitWriteOperationRunning(repositoryID: repository.id),
               let repositoryURL = repositoryURL(for: repository) else { return }
         guard (kind != .unstash && kind != .dropStash) || stash != nil else { return }
         let context = GitRemoteOperationContext(
@@ -2081,16 +2301,16 @@ final class AppState {
                 return
             }
         } catch {
-            guard gitRemoteOperationState == .running(context) else { return }
+            guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
             setGitRemoteOperationState(.failed(context: context, message: error.localizedDescription))
             await refreshAfterGitRemoteOperation(repository)
-            await loadStashes()
+            if selectedRepositoryID == repository.id { await loadStashes() }
             return
         }
-        guard gitRemoteOperationState == .running(context) else { return }
+        guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
         await refreshAfterGitRemoteOperation(repository)
-        await loadStashes()
-        guard gitRemoteOperationState == .running(context) else { return }
+        if selectedRepositoryID == repository.id { await loadStashes() }
+        guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
         setGitRemoteOperationState(
             .succeeded(GitRemoteOperationResult(context: context, completedAt: .now))
         )
@@ -2100,7 +2320,7 @@ final class AppState {
         repository: RegisteredRepository,
         changes: [GitChangeSelection]
     ) async {
-        guard !isGitWriteOperationRunning,
+        guard !isGitWriteOperationRunning(repositoryID: repository.id),
               !changes.isEmpty,
               let repositoryURL = repositoryURL(for: repository) else { return }
         let context = GitRemoteOperationContext(
@@ -2117,14 +2337,14 @@ final class AppState {
                 changes: changes
             )
         } catch {
-            guard gitRemoteOperationState == .running(context) else { return }
+            guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
             setGitRemoteOperationState(.failed(context: context, message: error.localizedDescription))
             await refreshAfterGitRemoteOperation(repository)
             return
         }
-        guard gitRemoteOperationState == .running(context) else { return }
+        guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
         await refreshAfterGitRemoteOperation(repository)
-        guard gitRemoteOperationState == .running(context) else { return }
+        guard repositoryGitOperations[repository.id]?.gitRemoteOperationState == .running(context) else { return }
         setGitRemoteOperationState(
             .succeeded(GitRemoteOperationResult(context: context, completedAt: .now))
         )
@@ -2148,33 +2368,19 @@ final class AppState {
     }
 
     private func setGitRemoteOperationState(_ state: GitRemoteOperationState) {
-        gitRemoteOperationSuccessDismissTask?.cancel()
-        gitRemoteOperationSuccessDismissTask = nil
-        gitRemoteOperationState = state
-        let autoDismissState: GitRemoteOperationState
-        switch state {
-        case .succeeded, .noChangesToPush:
-            autoDismissState = state
-        default:
-            return
-        }
-        gitRemoteOperationSuccessDismissTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(5))
-            } catch {
-                return
-            }
-            guard let self,
-                  gitRemoteOperationState == autoDismissState else { return }
-            gitRemoteOperationState = .idle
-            gitRemoteOperationSuccessDismissTask = nil
+        guard let repositoryID = state.context?.repositoryID else { return }
+        gitOperations(for: repositoryID).gitRemoteOperationState = state
+        if state.isRunning {
+            gitOperations(for: repositoryID).branchSwitchErrorMessage = nil
+            clearCommitExecutionState(repositoryID: repositoryID)
+            gitOperations(for: repositoryID).branchOperationStatusMessage = nil
+            gitOperations(for: repositoryID).branchOperationErrorMessage = nil
         }
     }
 
-    private func clearGitRemoteOperationState() {
-        gitRemoteOperationSuccessDismissTask?.cancel()
-        gitRemoteOperationSuccessDismissTask = nil
-        gitRemoteOperationState = .idle
+    private func clearGitRemoteOperationState(repositoryID: RegisteredRepository.ID? = nil) {
+        guard let repositoryID = repositoryID ?? gitOperationRepositoryID else { return }
+        gitOperations(for: repositoryID).gitRemoteOperationState = .idle
     }
 
     private func refreshAfterGitRemoteOperation(_ repository: RegisteredRepository) async {
@@ -2191,18 +2397,12 @@ final class AppState {
         }
     }
 
-    private func refreshAfterBranchOperation() async {
-        guard let repository = selectedRepository else { return }
-        if let repositoryURL = repositoryURL(for: repository) {
-            await javaLanguageProvider.notifyFilesChanged([repositoryURL])
-        }
-        await refreshRepository(repository)
-        historyInvalidationRevision += 1
-        if selectedSection == .history {
-            await refreshHistory()
-        } else {
-            await loadBranches()
-        }
+    private func beginBranchOperation(repositoryID: RegisteredRepository.ID) {
+        clearCommitExecutionState(repositoryID: repositoryID)
+        clearGitRemoteOperationState(repositoryID: repositoryID)
+        gitOperations(for: repositoryID).branchSwitchErrorMessage = nil
+        gitOperations(for: repositoryID).branchOperationErrorMessage = nil
+        gitOperations(for: repositoryID).branchOperationStatusMessage = nil
     }
 
     func setHistoryVerticalSplitFraction(_ fraction: Double) {
@@ -2307,9 +2507,12 @@ final class AppState {
     func blameForMergeConflict(
         file: GitConflictFile,
         resultContent: String,
-        includeSources: Bool = true
+        includeSources: Bool = true,
+        repositoryID: RegisteredRepository.ID? = nil
     ) async throws -> GitMergeConflictBlame {
-        guard let repositoryURL = activeRepositoryURL else {
+        guard let repositoryID = repositoryID ?? gitOperationRepositoryID,
+              let repository = repositories.first(where: { $0.id == repositoryID }),
+              let repositoryURL = repositoryURL(for: repository) else {
             return GitMergeConflictBlame()
         }
 
@@ -2439,18 +2642,35 @@ final class AppState {
         }
         let requestID = UUID()
         diffRequestID = requestID
+        let key = GitFileDiffCache.Key(repositoryURL: repositoryURL, selection: selection,
+                                       ignoresWhitespace: ignoresWhitespaceInDiff)
+        selectedDiffTask?.cancel()
+        if !key.representsDirectory, let cached = fileDiffCache.value(for: key) {
+            if currentDiff != cached { currentDiff = cached }
+            diffErrorMessage = nil
+            isLoadingDiff = false
+            diffRequestID = nil
+            return
+        }
         if presentation == .foreground {
             isLoadingDiff = true
             diffErrorMessage = nil
         }
 
         do {
-            let diff = try await gitRepositoryReader.fileDiff(
-                repositoryURL: repositoryURL,
-                target: .change(selection),
-                ignoringWhitespace: ignoresWhitespaceInDiff
-            )
+            let reader = gitRepositoryReader
+            let ignoresWhitespace = ignoresWhitespaceInDiff
+            let task = Task {
+                try await reader.fileDiff(repositoryURL: repositoryURL, target: .change(selection),
+                                          ignoringWhitespace: ignoresWhitespace)
+            }
+            selectedDiffTask = task
+            let diff = try await task.value
             guard diffRequestID == requestID else { return }
+            if !key.representsDirectory, key == GitFileDiffCache.Key(repositoryURL: repositoryURL, selection: selection,
+                                            ignoresWhitespace: ignoresWhitespace) {
+                fileDiffCache.insert(diff, for: key)
+            }
             if currentDiff != diff {
                 currentDiff = diff
             }
@@ -2512,22 +2732,103 @@ final class AppState {
         persistAppPreferences()
     }
 
+    var fileBrowsingScope: RepositoryFileScope? {
+        guard let rootURL = visibleWorkspaceRootURL else { return nil }
+        return repositoryFileScope(at: rootURL, excludesNestedRepositories: isRepositoryContext)
+    }
+
+    private func repositoryFileScope(at rootURL: URL, excludesNestedRepositories: Bool = true) -> RepositoryFileScope {
+        let nested = Set(repositories.compactMap { repository -> URL? in
+            guard let url = repositoryURL(for: repository)?.standardizedFileURL,
+                  url != rootURL.standardizedFileURL, url.path.hasPrefix(rootURL.standardizedFileURL.path + "/") else { return nil }
+            return url
+        })
+        var boundaries = nested
+        if let owner = repositories.first(where: { repositoryURL(for: $0)?.path == rootURL.path }) {
+            boundaries.formUnion((trackedGitlinks[owner.id] ?? []).map { rootURL.appendingPathComponent($0, isDirectory: true) })
+        }
+        return RepositoryFileScope(rootURL: rootURL, excludesNestedRepositories: excludesNestedRepositories,
+                                   nestedRepositoryURLs: boundaries)
+    }
+
+    private func ensureTrackedGitlinks(for repository: RegisteredRepository) async {
+        guard let url = repositoryURL(for: repository) else { return }
+        let revision = GitRepositoryMetadata.indexRevision(for: url)
+        guard trackedGitlinkRevisions[repository.id] != revision else { return }
+        let context = repositoryRefreshContextID
+        let paths = (try? await gitRepositoryReader.trackedGitlinkPaths(repositoryURL: url)) ?? []
+        guard context == repositoryRefreshContextID else { return }
+        trackedGitlinks[repository.id] = paths
+        trackedGitlinkRevisions[repository.id] = revision
+    }
+
+    func visibleFileEntries(_ entries: [WorkspaceFileEntry]) -> [WorkspaceFileEntry] {
+        guard let scope = fileBrowsingScope else { return [] }
+        let nestedPaths = Set(scope.nestedRepositoryURLs.map(\.path))
+        return entries.filter { (showsHiddenFiles || !$0.name.hasPrefix("."))
+            && (!scope.excludesNestedRepositories || !nestedPaths.contains($0.url.path)) }
+    }
+
+    private func trimFileTreesToCurrentScope() {
+        guard let scope = fileBrowsingScope else { return }
+        // Keep independently visited repositories. Only replace snapshots from
+        // another browsing policy for this same root (Workspace vs Repository).
+        let obsolete = fileChildrenScopes.filter { $0.value.rootURL.path == scope.rootURL.path && $0.value != scope }.map(\.key)
+        for url in obsolete {
+            fileChildren.removeValue(forKey: url)
+            fileChildrenScopes.removeValue(forKey: url)
+            staleFileDirectories.remove(url)
+        }
+    }
+
+    private func reloadExpandedFileDirectories() async {
+        guard let scope = fileBrowsingScope else { return }
+        await loadWorkspaceRoot()
+        for url in expandedDirectoryURLs.sorted(by: { $0.path.count < $1.path.count }) {
+            guard fileBrowsingScope == scope else { return }
+            if scope.contains(url) { await loadDirectoryChainForCurrentPresentation(startingAt: url) }
+        }
+    }
+
     func loadWorkspaceRoot() async {
         guard let visibleWorkspaceRootURL else { return }
         await loadDirectory(visibleWorkspaceRootURL)
     }
 
-    func loadDirectory(_ directoryURL: URL, forceReload: Bool = false) async {
+    func loadDirectory(_ directoryURL: URL, forceReload: Bool = false, scope requestedScope: RepositoryFileScope? = nil) async {
+        guard let initialScope = requestedScope ?? fileBrowsingScope else { return }
+        let context = repositoryRefreshContextID
+        if initialScope.excludesNestedRepositories,
+           let owner = repositories.first(where: { repositoryURL(for: $0)?.path == initialScope.rootURL.path }) {
+            await ensureTrackedGitlinks(for: owner)
+        }
+        guard context == repositoryRefreshContextID else { return }
+        let scope = repositoryFileScope(at: initialScope.rootURL, excludesNestedRepositories: initialScope.excludesNestedRepositories)
         let directoryURL = directoryURL.standardizedFileURL
-        guard (forceReload || fileChildren[directoryURL] == nil),
+        guard scope.contains(directoryURL),
+              (forceReload || fileChildren[directoryURL] == nil || fileChildrenScopes[directoryURL] != scope
+                || staleFileDirectories.contains(directoryURL)),
               !loadingDirectoryURLs.contains(directoryURL) else { return }
         loadingDirectoryURLs.insert(directoryURL)
         defer { loadingDirectoryURLs.remove(directoryURL) }
         do {
-            let children = try await workspaceFileBrowser.children(of: directoryURL)
+            let children = try await workspaceFileBrowser.children(of: directoryURL, scope: scope)
+            guard context == repositoryRefreshContextID else { return }
+            if let visibleScope = fileBrowsingScope, visibleScope != scope {
+                if visibleScope.contains(directoryURL) {
+                    // A visible root changed policy while I/O was in flight.
+                    loadingDirectoryURLs.remove(directoryURL)
+                    await loadDirectory(directoryURL, forceReload: true)
+                    return
+                }
+                if visibleScope.rootURL.path == scope.rootURL.path { return }
+            }
+            fileChildrenScopes[directoryURL] = scope
+            staleFileDirectories.remove(directoryURL)
             replaceChildren(children, of: directoryURL)
             directoryLoadErrors[directoryURL] = nil
         } catch {
+            guard context == repositoryRefreshContextID else { return }
             directoryLoadErrors[directoryURL] = error.localizedDescription
         }
     }
@@ -2922,6 +3223,7 @@ final class AppState {
     ) {
         guard fileURL.pathExtension.lowercased() == "java",
               let repositoryID = repositoryID(containing: fileURL) else { return }
+        javaNavigationTask?.cancel()
         let requestID = UUID()
         javaNavigationRequestID = requestID
         javaNavigationLoadingTask?.cancel()
@@ -2945,7 +3247,7 @@ final class AppState {
             range: JavaSourceRange(start: position, end: position)
         )
         currentFileNavigationLocation = origin
-        Task { [weak self] in
+        javaNavigationTask = Task { [weak self] in
             guard let self else { return }
             defer { self.finishJavaNavigation(requestID: requestID) }
             let navigationRequest = JavaNavigationRequest(
@@ -2953,6 +3255,11 @@ final class AppState {
                 fileURL: fileURL.standardizedFileURL,
                 position: position,
                 documentText: documentText
+            )
+            let enumDeclaration = JavaEnumReferenceResolver.declaration(for: navigationRequest)
+            let providerRequest = enumDeclaration == nil ? navigationRequest : JavaNavigationRequest(
+                action: .references, fileURL: navigationRequest.fileURL,
+                position: position, documentText: documentText
             )
             let myBatisTargets: [JavaNavigationTarget]
             if action == .implementation {
@@ -2978,6 +3285,15 @@ final class AppState {
             let hasUnsavedJavaTabs = hasUnsavedDocumentChanges || openFileTabs.contains {
                 $0.url.pathExtension.lowercased() == "java" && $0.text != $0.originalText
             }
+            let enumRepositoryURL = repositories.first(where: { $0.id == repositoryID }).flatMap(repositoryURL(for:))
+            let liveJavaDocuments = openFileTabs.reduce(into: [URL: String]()) { documents, tab in
+                if tab.url.pathExtension.lowercased() == "java" { documents[tab.url.standardizedFileURL] = tab.text }
+            }
+            let findSourceEnumTargets: @Sendable () -> [JavaNavigationTarget] = {
+                guard let enumDeclaration, let enumRepositoryURL else { return [] }
+                return JavaEnumReferenceResolver.targets(for: navigationRequest, declaration: enumDeclaration,
+                    repositoryURL: enumRepositoryURL, documents: liveJavaDocuments)
+            }
             // Current-document calls can navigate without starting/importing the
             // whole Java project. This resolver uses the live edit buffer, so it
             // also remains valid for unsaved changes in the active file.
@@ -2992,7 +3308,13 @@ final class AppState {
                 ) : []
             guard javaNavigationRequestID == requestID else { return }
             let targets: [JavaNavigationTarget]
-            if !myBatisTargets.isEmpty {
+            if enumDeclaration != nil {
+                // References require bindings (including switch labels and
+                // shadowed names), even when some source matches are available.
+                targets = await javaLanguageProvider.navigationTargets(
+                    repositoryID: repositoryID, request: providerRequest
+                )
+            } else if !myBatisTargets.isEmpty {
                 targets = myBatisTargets
             } else if !sourceDefinitionTargets.isEmpty {
                 targets = sourceDefinitionTargets
@@ -3001,27 +3323,45 @@ final class AppState {
             } else {
                 targets = await javaLanguageProvider.navigationTargets(
                     repositoryID: repositoryID,
-                    request: navigationRequest
+                    request: providerRequest
                 )
             }
             guard javaNavigationRequestID == requestID else { return }
-            let fallbackTargets = targets.isEmpty
-                ? await JavaWorkspaceNavigationFallback.targets(
-                    for: JavaNavigationRequest(
-                        action: action,
-                        fileURL: fileURL.standardizedFileURL,
-                        position: position,
-                        documentText: documentText
-                    ),
-                    workspaceURL: workspaceURL,
-                    repositories: repositories
+            let fallbackTargets: [JavaNavigationTarget]
+            if enumDeclaration != nil {
+                fallbackTargets = targets.isEmpty
+                    ? await Task.detached(priority: .userInitiated, operation: findSourceEnumTargets).value : []
+            } else if targets.isEmpty {
+                fallbackTargets = await JavaWorkspaceNavigationFallback.targets(
+                    for: navigationRequest, workspaceURL: workspaceURL, repositories: repositories
                 )
-                : []
+            } else {
+                fallbackTargets = []
+            }
             guard javaNavigationRequestID == requestID else { return }
-            let resolvedTargets = await annotateJavaNavigationTargets(targets + fallbackTargets)
-            let filteredTargets = await filterJavaNavigationTargets(resolvedTargets, action: action)
+            let scopedTargets = (targets + fallbackTargets).filter { target in
+                guard enumDeclaration != nil, let enumRepositoryURL else { return true }
+                return JavaNavigationFileScope.contains(target.fileURL, under: enumRepositoryURL)
+                    && !(target.fileURL.standardizedFileURL == navigationRequest.fileURL
+                        && target.range.start.line == position.line
+                        && target.range.start.character <= position.character
+                        && target.range.end.character > position.character)
+            }.map { target in
+                guard enumDeclaration != nil else { return target }
+                return JavaNavigationTarget(fileURL: target.fileURL, range: target.range,
+                    selectionRange: target.selectionRange, name: target.name, detail: target.detail,
+                    containerName: target.containerName, kind: .enumMember, origin: target.origin)
+            }
+            let resolvedTargets = await annotateJavaNavigationTargets(scopedTargets)
+            let filteredTargets = await filterJavaNavigationTargets(resolvedTargets, action: providerRequest.action,
+                documents: enumDeclaration == nil ? [:] : liveJavaDocuments.merging([navigationRequest.fileURL: documentText]) { _, new in new })
+                .sorted {
+                    if $0.fileURL.path != $1.fileURL.path { return $0.fileURL.path < $1.fileURL.path }
+                    if $0.range.start.line != $1.range.start.line { return $0.range.start.line < $1.range.start.line }
+                    return $0.range.start.character < $1.range.start.character
+                }
             guard javaNavigationRequestID == requestID else { return }
-            guard !filteredTargets.isEmpty else {
+            guard !filteredTargets.isEmpty || enumDeclaration != nil else {
                 let indexState = javaIndexSnapshot.repositories.first {
                     $0.repositoryID == repositoryID
                 }
@@ -3034,13 +3374,14 @@ final class AppState {
                 )
                 return
             }
-            if filteredTargets.count == 1, let target = filteredTargets.first {
+            if enumDeclaration == nil, filteredTargets.count == 1, let target = filteredTargets.first {
                 handleJavaNavigationTarget(target, origin: origin, anchor: anchor)
             } else {
                 javaNavigationResultPresentation = JavaNavigationResultPresentation(
-                    title: filteredTargets.first?.kind == .enum
+                    title: enumDeclaration.map { "\($0.qualifiedTypeName).\($0.name) 的引用" }
+                        ?? (filteredTargets.first?.kind == .enum
                         ? javaEnumNavigationTitle(documentText: documentText, position: position)
-                        : javaNavigationTitle(action),
+                        : javaNavigationTitle(action)),
                     targets: filteredTargets,
                     origin: origin,
                     anchor: anchor
@@ -3069,6 +3410,7 @@ final class AppState {
     }
 
     func searchJavaSymbols(query: String, scope: JavaSymbolSearchScope) {
+        javaSymbolSearchTask?.cancel()
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let requestID = UUID()
         javaSymbolSearchRequestID = requestID
@@ -3080,7 +3422,7 @@ final class AppState {
             return
         }
         isSearchingJavaSymbols = true
-        Task {
+        javaSymbolSearchTask = Task {
             let targets = await javaLanguageProvider.searchSymbols(
                 JavaSymbolSearchRequest(repositoryID: repositoryID, query: query, scope: scope)
             )
@@ -3233,12 +3575,12 @@ final class AppState {
         }
         guard !targetsToResolve.isEmpty else { return resolvedTargets }
 
-        let workspaceMavenProjects = await cachedJavaWorkspaceMavenProjects()
         let jarNames = Set(
             targetsToResolve.compactMap {
                 JavaNavigationTargetSourceResolver.jarName(for: $0.fileURL.absoluteString)
             }
         )
+        let workspaceMavenProjects = jarNames.isEmpty ? [] : await cachedJavaWorkspaceMavenProjects()
         let mavenCoordinates = await Task.detached(priority: .utility) {
             JavaNavigationTargetSourceResolver.mavenCoordinates(
                 for: jarNames,
@@ -3304,24 +3646,39 @@ final class AppState {
     }
 
     private func clearJavaNavigationCaches(changedFileURLs: [URL]? = nil) {
-        javaWorkspaceMavenProjectsTask?.cancel()
-        javaWorkspaceMavenProjectsTask = nil
-        javaWorkspaceMavenProjectsCacheKey = nil
-        javaNavigationOriginCache.removeAll(keepingCapacity: true)
+        let changesProjectModel = changedFileURLs == nil || changedFileURLs!.contains {
+            ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"].contains($0.lastPathComponent)
+                || $0.pathExtension.isEmpty || $0.path.contains("/.git/")
+                || (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        }
+        if changesProjectModel {
+            javaWorkspaceMavenProjectsTask?.cancel()
+            javaWorkspaceMavenProjectsTask = nil
+            javaWorkspaceMavenProjectsCacheKey = nil
+            javaNavigationOriginCache.removeAll(keepingCapacity: false)
+        } else if let changedFileURLs {
+            for url in changedFileURLs { javaNavigationOriginCache.removeValue(forKey: url.absoluteString) }
+        }
         if let workspaceURL {
             let workspaceURL = workspaceURL.standardizedFileURL
-            let selectedJavaFileURL = selectedFileURL?.pathExtension.lowercased() == "java" ? selectedFileURL : nil
-            let repositories = self.repositories
-            Task {
-                await JavaWorkspaceNavigationFallback.invalidate(
-                    workspaceURL: workspaceURL, changedFileURLs: changedFileURLs
-                )
-                if let selectedJavaFileURL {
-                    await JavaWorkspaceNavigationFallback.prepareMethodCallers(
-                        fileURL: selectedJavaFileURL, workspaceURL: workspaceURL, repositories: repositories
-                    )
-                }
+            Task { await JavaWorkspaceNavigationFallback.invalidate(workspaceURL: workspaceURL, changedFileURLs: changedFileURLs) }
+        }
+    }
+
+    private func enqueueJavaFileNotifications(_ urls: Set<URL>) {
+        pendingJavaFileNotifications.formUnion(urls)
+        guard javaFileNotificationTask == nil else { return }
+        let context = repositoryRefreshContextID
+        let generation = UUID()
+        javaNotificationGeneration = generation
+        javaFileNotificationTask = Task { [weak self] in
+            guard let self else { return }
+            while !pendingJavaFileNotifications.isEmpty, context == repositoryRefreshContextID {
+                let batch = Array(pendingJavaFileNotifications)
+                pendingJavaFileNotifications.removeAll()
+                await javaLanguageProvider.notifyFilesChanged(batch)
             }
+            if javaNotificationGeneration == generation { javaFileNotificationTask = nil }
         }
     }
 
@@ -3461,13 +3818,14 @@ final class AppState {
 
     private func filterJavaNavigationTargets(
         _ targets: [JavaNavigationTarget],
-        action: JavaNavigationAction
+        action: JavaNavigationAction,
+        documents: [URL: String] = [:]
     ) async -> [JavaNavigationTarget] {
         guard action == .incomingCalls || action == .references else { return targets }
         return await Task.detached(priority: .utility) {
             targets.filter { target in
-                guard let data = try? Data(contentsOf: target.fileURL),
-                      let text = String(data: data, encoding: .utf8) else { return true }
+                guard let text = documents[target.fileURL.standardizedFileURL]
+                    ?? (try? String(contentsOf: target.fileURL, encoding: .utf8)) else { return true }
                 let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
                 guard lines.indices.contains(target.range.start.line) else { return true }
                 let line = lines[target.range.start.line]
@@ -3517,13 +3875,6 @@ final class AppState {
         let javaHome = mavenSettings.javaHome.trimmingCharacters(in: .whitespacesAndNewlines)
         let settingsFile = mavenSettings.userSettingsFile.trimmingCharacters(in: .whitespacesAndNewlines)
         let localRepositoryURL = javaMavenLocalRepositoryURL
-        if let repository = selectedRepository, let repositoryURL = repositoryURL(for: repository) {
-            Task {
-                await JavaWorkspaceNavigationFallback.prepareMethodCallers(
-                    fileURL: repositoryURL, workspaceURL: workspaceURL, repositories: repositories
-                )
-            }
-        }
         Task {
             await javaLanguageProvider.configure(javaIndexSettings)
             await javaLanguageProvider.updateWorkspace(
@@ -3550,13 +3901,6 @@ final class AppState {
         }
         let fileURL = selectedFileURL.standardizedFileURL
         let text = documentText
-        let workspaceURL = self.workspaceURL
-        let repositories = self.repositories
-        Task {
-            await JavaWorkspaceNavigationFallback.prepareMethodCallers(
-                fileURL: fileURL, workspaceURL: workspaceURL, repositories: repositories
-            )
-        }
         if let cached = javaSemanticTokenCacheByFile[fileURL], cached.text == text {
             javaSemanticTokens = cached.tokens
             return
@@ -3580,6 +3924,13 @@ final class AppState {
                     text: text,
                     tokens: tokens
                 )
+                func cost(_ entry: JavaSemanticTokenCacheEntry) -> Int { entry.text.utf8.count + entry.tokens.count * 64 }
+                var bytes = javaSemanticTokenCacheByFile.values.reduce(0) { $0 + cost($1) }
+                for key in Array(javaSemanticTokenCacheByFile.keys) where bytes > 16 * 1_024 * 1_024 {
+                    if key == fileURL { continue }
+                    if let removed = javaSemanticTokenCacheByFile.removeValue(forKey: key) { bytes -= cost(removed) }
+                }
+                if bytes > 16 * 1_024 * 1_024 { javaSemanticTokenCacheByFile.removeValue(forKey: fileURL) }
             }
             javaSemanticTokens = tokens
         }
@@ -3633,6 +3984,7 @@ final class AppState {
 
         let collapseRevision = fileTreeCollapseRevision
         let showsHiddenFiles = self.showsHiddenFiles
+        guard let scope = fileBrowsingScope else { return false }
         func isCurrent() -> Bool {
             !Task.isCancelled && collapseRevision == fileTreeCollapseRevision
                 && self.showsHiddenFiles == showsHiddenFiles
@@ -3647,12 +3999,13 @@ final class AppState {
 
         while let nextURL = directories.popLast() {
             guard isCurrent() else { return false }
+            guard scope.contains(nextURL) else { continue }
             let children: [WorkspaceFileEntry]
             do {
-                if let cached = fileChildren[nextURL] {
+                if let cached = fileChildren[nextURL], fileChildrenScopes[nextURL] == scope {
                     children = cached
                 } else {
-                    children = try await workspaceFileBrowser.children(of: nextURL)
+                    children = try await workspaceFileBrowser.children(of: nextURL, scope: scope)
                     loadedChildren[nextURL] = children
                 }
             } catch {
@@ -3673,7 +4026,7 @@ final class AppState {
         }
 
         guard isCurrent() else { return false }
-        for (url, children) in loadedChildren where fileChildren[url] == nil {
+        for (url, children) in loadedChildren where fileChildren[url] == nil || fileChildrenScopes[url] != scope {
             fileChildren[url] = children
             directoryLoadErrors[url] = nil
         }
@@ -3752,12 +4105,6 @@ final class AppState {
         if fileURL != selectedFileURL {
             clearJavaSemanticTokensForFileTransition()
         }
-        if fileURL.pathExtension.lowercased() == "java",
-           let repositoryID = repositoryID(containing: fileURL) {
-            Task { await javaLanguageProvider.prioritize(repositoryID: repositoryID) }
-        } else {
-            clearJavaSemanticTokensForFileTransition()
-        }
         let targetLine = requestedRange.map { max(1, $0.start.line + 1) }
         if fileURL == selectedFileURL {
             if let targetLine {
@@ -3817,6 +4164,7 @@ final class AppState {
 
     func closeAllFileTabs() {
         openFileTabs = []
+        trimJavaSemanticTokenCacheToOpenTabs()
         selectedFileURL = nil
         currentFileNavigationLocation = nil
         loadedDocument = nil
@@ -4068,6 +4416,9 @@ final class AppState {
 
     private func trimJavaSemanticTokenCacheToOpenTabs() {
         let openURLs = Set(openFileTabs.map { $0.url.standardizedFileURL })
+        let retainedURLs = openURLs.union(fileTabSessionsByContext.filter { $0.key != currentFileTabContextKey }
+            .values.flatMap { $0.tabs.map { URL(fileURLWithPath: $0.path).standardizedFileURL } })
+        Task { await javaLanguageProvider.retainDocuments(retainedURLs) }
         javaSemanticTokenCacheByFile = javaSemanticTokenCacheByFile.filter {
             openURLs.contains($0.key)
         }
@@ -4227,29 +4578,53 @@ final class AppState {
         }
         workspaceMonitoringErrorMessage = nil
         clearJavaNavigationCaches(changedFileURLs: batch.requiresFullRescan ? nil : Array(batch.changedURLs))
-        await refreshLoadedDirectories(for: batch, workspaceURL: workspaceURL)
-        if let traceID {
-            await diagnosticLogger.record(
-                "workspace-batch directories-complete id=\(traceID)"
-            )
+        let changedURLs = Array(batch.changedURLs)
+        Task {
+            await WorkspaceFileIndex.shared.invalidate(changedURLs, fullRescan: batch.requiresFullRescan)
+            if !activeFileSearchQuery.isEmpty { searchFiles(query: activeFileSearchQuery) }
         }
-        await reloadSelectedFileIfChanged()
-        await javaLanguageProvider.notifyFilesChanged(Array(batch.changedURLs))
+        async let directoryRefresh: Void = refreshLoadedDirectories(for: batch, workspaceURL: workspaceURL)
+        async let documentRefresh: Void = reloadSelectedFileIfChanged()
+        enqueueJavaFileNotifications(batch.changedURLs)
 
         let changeScope = WorkspaceChangeScope(batch)
         markMavenProjectRevisions(for: changeScope)
 
-        let affectedRepositories = repositories.filter { repository in
-            repositoryURL(for: repository).map {
-                changeScope.affectsRepository(at: $0)
-            } ?? false
+        var affectedRepositories: [RegisteredRepository] = []
+        for repository in repositories {
+            guard let url = repositoryURL(for: repository) else { continue }
+            if changeScope.requiresFullRescan || batch.changedURLs.contains(where: repositoryFileScope(at: url).contains) {
+                affectedRepositories.append(repository)
+                continue
+            }
+            // Files ownership stops at child roots. Git ownership also includes
+            // tracked gitlinks, even when this repository has no .gitmodules.
+            guard batch.changedURLs.contains(where: { $0.path.hasPrefix(url.path + "/") }) else { continue }
+            await ensureTrackedGitlinks(for: repository)
+            let links = trackedGitlinks[repository.id] ?? []
+            let changesTrackedLink = batch.changedURLs.contains { changed in
+                links.contains { path in
+                    let link = url.appendingPathComponent(path).path
+                    return changed.path == link || changed.path.hasPrefix(link + "/")
+                }
+            }
+            if changesTrackedLink {
+                affectedRepositories.append(repository)
+            } else {
+                let paths = batch.changedURLs.filter { $0.path.hasPrefix(url.path + "/") }
+                    .map { String($0.path.dropFirst(url.path.count + 1)) }
+                let included = (try? await gitRepositoryReader.includesAnyUnignoredPath(repositoryURL: url, paths: paths)) ?? true
+                if included { affectedRepositories.append(repository) }
+            }
         }
         if let traceID {
             await diagnosticLogger.record(
                 "workspace-batch repositories id=\(traceID) count=\(affectedRepositories.count)"
             )
         }
+        fileDiffCache.invalidate(repositoryPaths: Set(affectedRepositories.compactMap { repositoryURL(for: $0)?.path }))
         await refreshRepositories(affectedRepositories)
+        _ = await (directoryRefresh, documentRefresh)
         if let selectedRepositoryID,
            affectedRepositories.contains(where: { $0.id == selectedRepositoryID }) {
             historyInvalidationRevision += 1
@@ -4263,18 +4638,38 @@ final class AppState {
 
     private func refreshLoadedDirectories(
         for batch: WorkspaceChangeBatch,
-        workspaceURL: URL
+        workspaceURL: URL,
+        refreshInactive: Bool = false
     ) async {
         let directories = WorkspaceTreeRefreshPlanner.directoriesToRefresh(
-            for: batch,
-            workspaceURL: workspaceURL,
+            for: batch, workspaceURL: workspaceURL,
             loadedDirectoryURLs: Set(fileChildren.keys).union(directoryLoadErrors.keys)
         )
         for directoryURL in directories {
-            await loadDirectory(directoryURL, forceReload: true)
+            let visibleScope = fileBrowsingScope
+            let isVisible = visibleScope?.contains(directoryURL) == true
+            let cachedScope = fileChildrenScopes[directoryURL]
+            let scope = isVisible ? visibleScope : cachedScope
+            guard let scope, scope.contains(directoryURL) else { continue }
+            let ownsChanges = batch.requiresFullRescan || batch.changedURLs.contains(where: scope.contains)
+            let newBoundary = batch.changedURLs.contains { changed in
+                changed.deletingLastPathComponent().path == directoryURL.path && RepositoryFileScope.isGitRoot(changed)
+                    && (fileChildren[directoryURL] ?? []).contains(where: { $0.url.path == changed.path })
+            }
+            guard ownsChanges || newBoundary else { continue }
+            if !isVisible && !refreshInactive {
+                staleFileDirectories.insert(directoryURL)
+                continue
+            }
+            if refreshInactive || directoryURL.path == scope.rootURL.path || expandedDirectoryURLs.contains(directoryURL) {
+                await loadDirectory(directoryURL, forceReload: true, scope: scope)
+            } else {
+                staleFileDirectories.insert(directoryURL)
+            }
         }
         if compactsSingleChildDirectories {
-            for directoryURL in directories where expandedDirectoryURLs.contains(directoryURL) {
+            for directoryURL in directories where expandedDirectoryURLs.contains(directoryURL)
+                && fileBrowsingScope?.contains(directoryURL) == true {
                 await loadCompactedDirectoryChain(startingAt: directoryURL)
             }
         }
@@ -4287,6 +4682,9 @@ final class AppState {
     private func markMavenProjectRevisions(for scope: WorkspaceChangeScope) {
         for repository in repositories {
             guard let repositoryURL = repositoryURL(for: repository),
+                  scope.requiresFullRescan || scope.changedPaths.contains(where: {
+                      repositoryFileScope(at: repositoryURL).contains(URL(fileURLWithPath: $0))
+                  }),
                   MavenProjectRefreshPlanner.shouldRefresh(
                     for: scope,
                     repositoryURL: repositoryURL
@@ -4333,9 +4731,7 @@ final class AppState {
                   expandedDirectoryURLs.contains(directoryURL.standardizedFileURL),
                   directoryLoadErrors[currentURL] == nil,
                   let children = fileChildren[currentURL] else { return }
-            let visibleChildren = showsHiddenFiles
-                ? children
-                : children.filter { !$0.name.hasPrefix(".") }
+            let visibleChildren = visibleFileEntries(children)
             guard visibleChildren.count == 1,
                   let child = visibleChildren.first,
                   child.isDirectory else { return }
@@ -4362,6 +4758,8 @@ final class AppState {
             }
             for cachedURL in cachedDescendants {
                 fileChildren[cachedURL] = nil
+                fileChildrenScopes.removeValue(forKey: cachedURL)
+                staleFileDirectories.remove(cachedURL)
                 directoryLoadErrors[cachedURL] = nil
                 expandedDirectoryURLs.remove(cachedURL)
             }
@@ -4375,11 +4773,13 @@ final class AppState {
         textSearchRequestID = nil
         isSearchingFiles = false
         isSearchingText = false
+        activeFileSearchQuery = ""
     }
 
     func searchFiles(query: String) {
+        activeFileSearchQuery = query
         fileSearchTask?.cancel()
-        guard let searchRootURL = visibleWorkspaceRootURL else { return }
+        guard let searchRootURL = visibleWorkspaceRootURL, let scope = fileBrowsingScope else { return }
         let requestID = UUID()
         fileSearchRequestID = requestID
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -4394,7 +4794,7 @@ final class AppState {
             guard let self else { return }
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             guard !Task.isCancelled, fileSearchRequestID == requestID else { return }
-            let results = await workspaceFileSearch.search(in: searchRootURL, query: query, limit: 100)
+            let results = await workspaceFileSearch.search(in: searchRootURL, query: query, limit: 100, scope: scope)
             guard !Task.isCancelled, fileSearchRequestID == requestID,
                   visibleWorkspaceRootURL == searchRootURL else { return }
             fileSearchResults = results
@@ -4405,7 +4805,7 @@ final class AppState {
 
     func searchWorkspaceText(query: String) {
         textSearchTask?.cancel()
-        guard let searchRootURL = visibleWorkspaceRootURL else { return }
+        guard let searchRootURL = visibleWorkspaceRootURL, let scope = fileBrowsingScope else { return }
         let requestID = UUID()
         textSearchRequestID = requestID
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -4421,7 +4821,7 @@ final class AppState {
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             guard !Task.isCancelled, textSearchRequestID == requestID else { return }
             let results = await workspaceTextSearch.search(
-                in: searchRootURL, query: query, limit: 300,
+                in: searchRootURL, query: query, limit: 300, scope: scope,
                 onUpdate: { [weak self] results in
                     Task { @MainActor [weak self] in
                         guard let self, self.textSearchRequestID == requestID,
@@ -5414,6 +5814,8 @@ final class AppState {
     }
 
     func removeRepository(_ id: RegisteredRepository.ID) {
+        guard !isGitWriteOperationRunning(repositoryID: id) else { return }
+        repositoryGitOperations[id] = nil
         guard let index = repositories.firstIndex(where: { $0.id == id }) else { return }
         let removesActiveContext = navigationContext == .repository(id)
         if removesActiveContext {
@@ -5452,6 +5854,7 @@ final class AppState {
     }
 
     func relocateRepository(_ id: RegisteredRepository.ID) {
+        guard !isGitWriteOperationRunning(repositoryID: id) else { return }
         guard let workspaceURL = availableWorkspaceURL(),
               let index = repositories.firstIndex(where: { $0.id == id }) else { return }
         let existingRepository = repositories[index]
@@ -5662,8 +6065,8 @@ final class AppState {
                 break
             }
 
-            await repositoryRefreshLimiter.acquire()
-            if Task.isCancelled {
+            await repositoryRefreshLimiter.acquire(foreground: isRepositoryContext && repository.id == selectedRepositoryID)
+            if Task.isCancelled || !isCurrentRepositoryRefresh(repository, workspacePath: workspace.path, refreshContextID: refreshContextID) {
                 await repositoryRefreshLimiter.release()
                 break
             }
@@ -5691,6 +6094,7 @@ final class AppState {
                     historyInvalidationRevision += 1
                 }
                 if previousSnapshot != snapshot {
+                    fileDiffCache.invalidate(repositoryPaths: [repositoryURL.standardizedFileURL.path])
                     repositorySnapshots[repository.id] = snapshot
                 }
                 if let excluded = excludedCommitChanges[repository.id], !excluded.isEmpty {

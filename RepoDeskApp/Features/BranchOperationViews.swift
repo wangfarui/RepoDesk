@@ -113,6 +113,7 @@ final class MergeConflictEditorWindowController: NSObject, NSWindowDelegate {
 @MainActor
 struct MergeConflictResolverSheet: View {
     @Bindable var appState: AppState
+    @Environment(\.dismiss) private var dismiss
     @State private var selectedPaths = Set<String>()
     @State private var mergeQueue: [String] = []
     @State private var groupsFilesByDirectory = false
@@ -181,6 +182,9 @@ struct MergeConflictResolverSheet: View {
                     ProgressView()
                         .controlSize(.small)
                 }
+                Button("稍后处理") { dismiss() }
+                    .disabled(appState.isResolvingMergeConflict)
+                    .buttonStyle(MergeDialogButtonStyle())
                 Button("Close") {
                         Task { await appState.closeMergeConflictResolution() }
                     }
@@ -306,7 +310,7 @@ struct MergeConflictResolverSheet: View {
     }
 
     private var targetBranchName: String {
-        guard let repositoryID = appState.selectedRepositoryID else { return "Current Branch" }
+        guard let repositoryID = appState.gitOperationRepositoryID else { return "Current Branch" }
         if let snapshot = appState.repositorySnapshots[repositoryID] {
             return snapshot.isDetachedHEAD ? "Detached HEAD" : snapshot.branch
         }
@@ -324,9 +328,10 @@ struct MergeConflictResolverSheet: View {
 
     private func resolveSelected(with side: GitConflictSide) {
         let paths = selectedFiles.map(\.path)
+        let repositoryID = appState.gitOperationRepositoryID
         Task {
             for path in paths {
-                guard await appState.acceptConflictFile(path: path, side: side) else { break }
+                guard await appState.acceptConflictFile(path: path, side: side, repositoryID: repositoryID) else { break }
             }
         }
     }
@@ -343,6 +348,7 @@ struct MergeConflictResolverSheet: View {
             let path = mergeQueue.removeFirst()
             guard let file = appState.conflictFiles.first(where: { $0.path == path }) else { continue }
             isShowingEditor = true
+            let repositoryID = appState.gitOperationRepositoryID
             editorWindow.present(
                 MergeConflictEditorSheet(
                     file: file,
@@ -350,16 +356,16 @@ struct MergeConflictResolverSheet: View {
                     theirsBranch: appState.mergeSourceBranch ?? "Incoming Branch",
                     fontSize: appState.fileContentFontSize,
                     apply: { document in
-                        await appState.resolveConflict(path: file.path, result: document.result, document: document)
+                        await appState.resolveConflict(path: file.path, result: document.result, document: document, repositoryID: repositoryID)
                     },
                     saveProgress: { document in
-                        await appState.saveConflictProgress(path: file.path, result: document.result, document: document)
+                        await appState.saveConflictProgress(path: file.path, result: document.result, document: document, repositoryID: repositoryID)
                     },
                     loadBlame: { result, includeSources in
-                        try await appState.blameForMergeConflict(file: file, resultContent: result, includeSources: includeSources)
+                        try await appState.blameForMergeConflict(file: file, resultContent: result, includeSources: includeSources, repositoryID: repositoryID)
                     },
                     operationError: { appState.branchOperationErrorMessage },
-                    acceptFile: { side in await appState.acceptConflictFile(path: file.path, side: side) },
+                    acceptFile: { side in await appState.acceptConflictFile(path: file.path, side: side, repositoryID: repositoryID) },
                     windowController: editorWindow
                 ),
                 onClose: showNextQueuedFile

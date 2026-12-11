@@ -27,6 +27,7 @@ swiftc \
   -Xcc "-fmodules-cache-path=${module_cache}" \
   -strict-concurrency=complete \
   -warnings-as-errors \
+  -whole-module-optimization \
   -typecheck \
   "${project_dir}"/RepoDeskApp/**/*.swift
 
@@ -45,6 +46,7 @@ swiftc \
 
 swiftc \
   -parse-as-library \
+  -whole-module-optimization \
   -emit-library \
   -emit-module \
   -enable-testing \
@@ -55,6 +57,24 @@ swiftc \
   "${project_dir}"/RepoDeskApp/**/*.swift \
   -emit-module-path "${project_dir}/build/RepoDesk.swiftmodule" \
   -o "${project_dir}/build/libRepoDesk.dylib"
+
+for verification in verify-repository-files-boundary verify-resource-performance verify-workspace-refresh-isolation verify-editor-incremental-highlighting; do
+  swiftc -parse-as-library -Xcc "-fmodules-cache-path=${module_cache}" \
+    -strict-concurrency=complete -warnings-as-errors \
+    -I "${project_dir}/build" -L "${project_dir}/build" -lRepoDesk \
+    "${project_dir}/scripts/${verification}.swift" -o "${project_dir}/build/${verification}"
+  DYLD_LIBRARY_PATH="${project_dir}/build" "${project_dir}/build/${verification}"
+done
+
+swiftc \
+  -parse-as-library \
+  -Xcc "-fmodules-cache-path=${module_cache}" \
+  -strict-concurrency=complete -warnings-as-errors \
+  -I "${project_dir}/build" -L "${project_dir}/build" -lRepoDesk \
+  "${project_dir}/scripts/verify-git-repository-isolation.swift" \
+  -o "${project_dir}/build/verify-git-repository-isolation"
+DYLD_LIBRARY_PATH="${project_dir}/build" "${project_dir}/build/verify-git-repository-isolation"
+
 
 swiftc \
   -parse-as-library \
@@ -467,6 +487,15 @@ swiftc \
   "${project_dir}/scripts/verify-java-local-method-navigation.swift" \
   -o "${project_dir}/build/verify-java-local-method-navigation"
 DYLD_LIBRARY_PATH="${project_dir}/build" "${project_dir}/build/verify-java-local-method-navigation"
+
+swiftc \
+  -parse-as-library \
+  -Xcc "-fmodules-cache-path=${module_cache}" \
+  -strict-concurrency=complete -warnings-as-errors \
+  -I "${project_dir}/build" -L "${project_dir}/build" -lRepoDesk \
+  "${project_dir}/scripts/verify-java-enum-references.swift" \
+  -o "${project_dir}/build/verify-java-enum-references"
+DYLD_LIBRARY_PATH="${project_dir}/build" "${project_dir}/build/verify-java-enum-references"
 
 "${script_dir}/bootstrap-java-language-runtime.sh"
 "${script_dir}/bootstrap-jar-decompiler.sh"
@@ -885,6 +914,7 @@ swiftc \
   -Xcc "-fmodules-cache-path=${module_cache}" \
   -strict-concurrency=complete \
   -warnings-as-errors \
+  "${project_dir}/RepoDeskApp/Files/RepositoryFileScope.swift" \
   "${project_dir}/RepoDeskApp/Files/WorkspaceChangeMonitor.swift" \
   "${project_dir}/scripts/verify-file-monitor.swift" \
   -framework CoreServices \
@@ -897,6 +927,7 @@ swiftc \
   -Xcc "-fmodules-cache-path=${module_cache}" \
   -strict-concurrency=complete \
   -warnings-as-errors \
+  "${project_dir}/RepoDeskApp/Files/RepositoryFileScope.swift" \
   "${project_dir}/RepoDeskApp/Files/WorkspaceChangeMonitor.swift" \
   "${project_dir}/scripts/verify-workspace-change-stress.swift" \
   -framework CoreServices \
@@ -1003,6 +1034,7 @@ swiftc \
   "${project_dir}/RepoDeskApp/Maven/MavenHomeValidator.swift" \
   "${project_dir}/RepoDeskApp/Maven/JavaHomeValidator.swift" \
   "${project_dir}/RepoDeskApp/Maven/MavenPathValidator.swift" \
+  "${project_dir}/RepoDeskApp/Files/RepositoryFileScope.swift" \
   "${project_dir}/RepoDeskApp/Files/WorkspaceChangeMonitor.swift" \
   "${project_dir}/RepoDeskApp/Maven/MavenProjectRefreshPlanner.swift" \
   "${project_dir}/RepoDeskApp/Process/CommandRunner.swift" \

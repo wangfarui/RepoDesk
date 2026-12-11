@@ -314,10 +314,10 @@ struct ChangesView: View {
                 CommitExecutionStatusView(
                     state: appState.commitExecutionState,
                     retryCommit: { andPush in
-                        Task { await appState.commitChanges(andPush: andPush) }
+                        performCommitOperation { await appState.commitChanges(andPush: andPush) }
                     },
                     retryPush: {
-                        Task { await appState.retryCommitPush() }
+                        performCommitOperation { await appState.retryCommitPush() }
                     },
                     showInHistory: appState.showCommitInHistory,
                     dismiss: appState.dismissCommitExecutionResult
@@ -326,7 +326,7 @@ struct ChangesView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    Task { await appState.commitChanges(andPush: false) }
+                    performCommitOperation { await appState.commitChanges(andPush: false) }
                 } label: {
                     commitButtonLabel(pushes: false)
                 }
@@ -336,7 +336,7 @@ struct ChangesView: View {
                 .help("提交勾选的改动")
 
                 Button {
-                    Task { await appState.commitChanges(andPush: true) }
+                    performCommitOperation { await appState.commitChanges(andPush: true) }
                 } label: {
                     commitButtonLabel(pushes: true)
                 }
@@ -1146,7 +1146,7 @@ struct ChangesView: View {
         }
         .buttonStyle(.plain)
         .focusable(false)
-        .disabled(selections.isEmpty || appState.isGitWriteOperationRunning)
+        .disabled(selections.isEmpty || appState.isGitWriteOperationRunning(repositoryID: repository.id))
         .help(state == .checked ? "从本次 Commit 中排除" : "加入本次 Commit")
     }
 
@@ -1453,12 +1453,20 @@ struct ChangesView: View {
         )
     }
 
+    private func performCommitOperation(_ operation: @escaping @MainActor () async -> Void) {
+        let repositoryID = appState.changesCommitRepositoryID
+        Task {
+            guard repositoryID == appState.changesCommitRepositoryID else { return }
+            await operation()
+        }
+    }
+
     private func requestRollback(
         title: String,
         repository: RegisteredRepository,
         selections: [GitChangeSelection]
     ) {
-        guard !selections.isEmpty, !appState.isGitWriteOperationRunning else { return }
+        guard !selections.isEmpty, !appState.isGitWriteOperationRunning(repositoryID: repository.id) else { return }
         rollbackRequest = ChangesRollbackRequest(
             repository: repository,
             selections: selections,

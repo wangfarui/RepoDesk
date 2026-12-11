@@ -63,7 +63,7 @@ struct WorkspaceSidebar: View {
                 }
                 .buttonStyle(.borderless)
                 .labelStyle(.iconOnly)
-                .disabled(appState.isGitWriteOperationRunning)
+                .disabled(appState.hasActiveGitOperations)
                 .help("新增工作区")
             }
             .padding(.horizontal, 8)
@@ -252,7 +252,7 @@ struct WorkspaceSidebar: View {
             .buttonStyle(.plain)
             .disabled(
                 appState.workspace?.path != workspace.path
-                    && appState.isGitWriteOperationRunning
+                    && appState.hasActiveGitOperations
             )
             .background(
                 isSelectedWorkspace(workspace) ? Color.accentColor.opacity(0.14) : Color.clear,

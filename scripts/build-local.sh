@@ -31,6 +31,7 @@ swift -module-cache-path "${project_dir}/build/ModuleCache" \
 swiftc \
   -target "${build_arch}-apple-macos${deployment_target}" \
   -parse-as-library \
+  -whole-module-optimization \
   -Xcc "-fmodules-cache-path=${project_dir}/build/ModuleCache" \
   "${project_dir}"/RepoDeskApp/**/*.swift \
   -o "${contents_dir}/MacOS/RepoDesk"
