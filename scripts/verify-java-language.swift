@@ -668,7 +668,7 @@ enum VerifyJavaLanguage {
         )
         try require(JavaIndexSettings.default.maximumJVMCount == 1, "Unexpected JVM default")
         try require(JavaIndexSettings.default.maximumHeapMegabytes == 2_048, "Unexpected heap default")
-        try require(JavaIndexSettings.default.cacheLimitGigabytes == 10, "Unexpected cache default")
+        try require(JavaIndexSettings.default.cacheLimitGigabytes == 3, "Unexpected cache default")
         let clamped = JavaIndexSettings(
             maximumJVMCount: 10,
             processorCountPerJVM: 0,
@@ -944,6 +944,10 @@ enum VerifyJavaLanguage {
             projectJavaHome: nil,
             mavenUserSettingsFile: nil
         )
+        try await Task.sleep(for: .milliseconds(80))
+        let idleSessions = await registry.snapshot()
+        try require(idleSessions.started.isEmpty, "Workspace discovery eagerly started a JVM")
+        await engine.prioritize(repositoryID: repositories[0].id)
         try await Task.sleep(for: .milliseconds(80))
         await engine.prioritize(repositoryID: repositories[1].id)
         try await waitUntil(timeout: .seconds(4)) {

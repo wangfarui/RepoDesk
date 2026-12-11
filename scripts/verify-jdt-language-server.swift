@@ -394,6 +394,30 @@ enum VerifyJDTLanguageServer {
                 "Enum usages were not marked as enum navigation targets"
             )
 
+            let enumMemberUsages = try await targets(
+                session: session, action: .contextual, fileURL: enumURL,
+                text: processingOrderNotifyState, symbol: "WAITING"
+            )
+            let memberUsePosition = try position(text: enumUsage, symbol: "WAITING")
+            try require(
+                enumMemberUsages.count == 1 && enumMemberUsages.contains {
+                    target($0, in: sourceRoot.appendingPathComponent("EnumUsage.java"), contains: memberUsePosition)
+                },
+                "Command-click enum member declaration did not find its actual usage: \(enumMemberUsages)"
+            )
+            let memberDeclaration = try await targets(
+                session: session, action: .contextual,
+                fileURL: sourceRoot.appendingPathComponent("EnumUsage.java"),
+                text: enumUsage, symbol: "WAITING"
+            )
+            let memberDeclarationPosition = try position(text: processingOrderNotifyState, symbol: "WAITING")
+            try require(
+                memberDeclaration.count == 1 && memberDeclaration.contains {
+                    target($0, in: enumURL, contains: memberDeclarationPosition)
+                },
+                "Command-click enum member usage stopped navigating to its declaration"
+            )
+
             let declarationStart = ContinuousClock.now
             let declaration = try await targets(
                 session: session,
@@ -822,6 +846,9 @@ enum VerifyJDTLanguageServer {
                 },
                 "Contextual declaration did not include the actual unsaved call expression"
             )
+            await session.retainDocuments([])
+            let reopenedTokens = try await session.semanticTokens(fileURL: friendlyURL, text: friendlyGreeter)
+            try require(!reopenedTokens.isEmpty, "Closing unused working copies prevented a later semantic request")
         } catch {
             await session.shutdown()
             throw error

@@ -24,6 +24,13 @@ enum JavaWorkspaceNavigationFallback {
         await callerIndexCache.prepare(workspaceURL: workspaceURL, repositoryURL: repositoryURL)
     }
 
+    static func releaseUnusedResources() async {
+        syntaxCache.removeAll()
+        MyBatisMapperNavigationResolver.releaseUnusedResources()
+        await callerIndexCache.releaseUnusedResources()
+        await indexCache.releaseUnusedResources()
+    }
+
     static func isMethodDeclaration(_ request: JavaNavigationRequest) -> Bool {
         request.action == .contextual
             && methodDeclarationRange(in: request.documentText, at: request.position) != nil
@@ -36,6 +43,14 @@ enum JavaWorkspaceNavigationFallback {
     ) async -> [JavaNavigationTarget] {
         guard request.action == .contextual || request.action == .declaration,
               let workspaceURL else { return [] }
+
+        if let declaration = JavaEnumReferenceResolver.declaration(for: request),
+           let repositoryURL = owningRepository(fileURL: request.fileURL, workspaceURL: workspaceURL,
+                                                 repositories: repositories) {
+            return await Task.detached(priority: .userInitiated) {
+                JavaEnumReferenceResolver.targets(for: request, declaration: declaration, repositoryURL: repositoryURL)
+            }.value
+        }
 
         let localTargets = await Task.detached(priority: .userInitiated) {
             JavaLocalMethodNavigationResolver.targets(for: request)
@@ -486,6 +501,14 @@ private actor JavaMethodCallerIndexCache {
         var methodsByFile: [String: Set<String>] = [:]
         var filesByMethodName: [String: Set<String>] = [:]
 
+        var estimatedBytes: Int {
+            // Reverse-index paths share the String backing storage with the
+            // forward index. Count their set slots, not another path allocation.
+            methodsByFile.reduce(0) { total, item in
+                total + item.key.utf8.count + 128 + item.value.reduce(0) { $0 + $1.utf8.count + 64 }
+            } + filesByMethodName.reduce(0) { $0 + $1.key.utf8.count + $1.value.count * 32 + 128 }
+        }
+
         mutating func update(_ files: [URL], repositoryURL: URL, validatesScope: Bool = true) {
             for fileURL in files {
                 guard !Task.isCancelled else { return }
@@ -556,6 +579,16 @@ private actor JavaMethodCallerIndexCache {
     }
 
     private var entries: [Key: Entry] = [:]
+    private var order: [Key] = []
+    private var costs: [Key: Int] = [:]
+
+
+    func releaseUnusedResources() {
+        entries.values.forEach { $0.task.cancel() }
+        entries.removeAll()
+        costs.removeAll()
+        order.removeAll()
+    }
 
     func prepare(workspaceURL: URL, repositoryURL: URL) async {
         _ = await index(workspaceURL: workspaceURL, repositoryURL: repositoryURL)
@@ -586,6 +619,15 @@ private actor JavaMethodCallerIndexCache {
         guard entries[key]?.generation == entry.generation else {
             return await index(workspaceURL: workspaceURL, repositoryURL: repositoryURL)
         }
+        costs[key] = result.estimatedBytes
+        order.removeAll { $0 == key }
+        order.append(key)
+        while order.count > 2 || costs.values.reduce(0, +) > 32 * 1_024 * 1_024 {
+            guard let victim = order.first else { break }
+            order.removeFirst()
+            costs.removeValue(forKey: victim)
+            entries.removeValue(forKey: victim)
+        }
         return result
     }
 
@@ -608,6 +650,8 @@ private actor JavaMethodCallerIndexCache {
                 && (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory != true
             }) else {
                 entries.removeValue(forKey: key)?.task.cancel()
+                order.removeAll { $0 == key }
+                costs.removeValue(forKey: key)
                 continue
             }
             // Keep the previous build alive: an edit during prewarming must
@@ -631,6 +675,11 @@ private actor JavaWorkspaceNavigationIndexCache {
 
     private var entries: [CacheKey: [String: [URL]]] = [:]
     private var generation = UUID()
+
+    func releaseUnusedResources() {
+        generation = UUID()
+        entries.removeAll()
+    }
 
     func sourceFilesByType(
         workspaceURL: URL,

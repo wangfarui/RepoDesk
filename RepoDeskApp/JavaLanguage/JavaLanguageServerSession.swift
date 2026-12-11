@@ -25,6 +25,7 @@ protocol JavaLanguageServerSession: Sendable {
     func shutdown() async
     func openOrUpdateDocument(fileURL: URL, text: String) async throws
     func closeDocument(fileURL: URL) async
+    func retainDocuments(_ fileURLs: Set<URL>) async
     func navigationTargets(for request: JavaNavigationRequest) async throws -> [JavaNavigationTarget]
     func searchSymbols(query: String, scope: JavaSymbolSearchScope) async throws -> [JavaNavigationTarget]
     func semanticTokens(fileURL: URL, text: String) async throws -> [JavaSemanticToken]
@@ -32,3 +33,7 @@ protocol JavaLanguageServerSession: Sendable {
 }
 
 typealias JavaLanguageServerFactory = @Sendable () -> any JavaLanguageServerSession
+
+extension JavaLanguageServerSession {
+    func retainDocuments(_ fileURLs: Set<URL>) async {}
+}

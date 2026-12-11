@@ -3,6 +3,8 @@ import Foundation
 enum MyBatisMapperNavigationResolver {
     private static let cache = MapperIndexCache()
 
+    static func releaseUnusedResources() { cache.removeAll() }
+
     private struct MapperIdentity: Hashable {
         let namespace: String
         let methodName: String
@@ -80,6 +82,13 @@ enum MyBatisMapperNavigationResolver {
         private var entries: [URL: Entry] = [:]
         private var order: [URL] = []
 
+        func removeAll() {
+            lock.withLock {
+                entries.removeAll()
+                order.removeAll()
+            }
+        }
+
         func targets(identity: MapperIdentity, repositoryRoot: URL) -> [JavaNavigationTarget] {
             lock.withLock {
                 if entries[repositoryRoot] == nil {
@@ -96,6 +105,12 @@ enum MyBatisMapperNavigationResolver {
                     identity: identity, sources: entries[repositoryRoot]?.sources ?? [:]
                 )
                 if !Task.isCancelled { entries[repositoryRoot]?.results[identity] = result }
+                order.removeAll { $0 == repositoryRoot }
+                order.append(repositoryRoot)
+                while entries.values.reduce(0, { $0 + $1.sources.values.reduce(0) { $0 + $1.utf8.count } }) > 8 * 1_024 * 1_024 {
+                    guard !order.isEmpty else { break }
+                    entries.removeValue(forKey: order.removeFirst())
+                }
                 return result
             }
         }

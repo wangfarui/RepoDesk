@@ -4,7 +4,7 @@ struct JavaIndexSettings: Codable, Equatable, Sendable {
     static let defaultMaximumJVMCount = 1
     static let defaultProcessorCount = 2
     static let defaultMaximumHeapMegabytes = 2_048
-    static let defaultCacheLimitGigabytes = 10
+    static let defaultCacheLimitGigabytes = 3
 
     var maximumJVMCount: Int
     var processorCountPerJVM: Int

@@ -4,6 +4,20 @@ struct JavaLanguageCacheStore: @unchecked Sendable {
     private static let cacheSchemaVersion = "jdtls-1.61.0-release-v1"
     private static let defaultScopeIdentifier = "repository-boundaries-v1"
     private static let scopeMarkerName = ".repodesk-repository-scope"
+    private final class Leases: @unchecked Sendable {
+        let lock = NSLock()
+        var repositories: [UUID: URL] = [:]
+    }
+    private let leases = Leases()
+
+    func beginUse(repositoryURL: URL, token: UUID) {
+        leases.lock.withLock { leases.repositories[token] = repositoryURL.standardizedFileURL }
+    }
+
+    func endUse(token: UUID) {
+        _ = leases.lock.withLock { leases.repositories.removeValue(forKey: token) }
+    }
+
     private let fileManager: FileManager
     let rootURL: URL
 
@@ -84,9 +98,12 @@ struct JavaLanguageCacheStore: @unchecked Sendable {
     }
 
     func trim(to maximumBytes: Int64, excluding repositoryURLs: Set<URL>) -> Int64 {
+        leases.lock.lock()
+        defer { leases.lock.unlock() }
         var total = totalBytes()
         guard total > maximumBytes else { return total }
-        let excludedPaths = Set(repositoryURLs.map {
+        let protectedURLs = repositoryURLs.union(leases.repositories.values)
+        let excludedPaths = Set(protectedURLs.map {
             cacheDirectory(for: $0).resolvingSymlinksInPath().standardizedFileURL.path
         })
         let directories = (try? fileManager.contentsOfDirectory(

@@ -41,6 +41,7 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
     private var timeoutTasks: [Int: Task<Void, Never>] = [:]
     private var nextRequestID = 1
     private var documentVersions: [URL: Int] = [:]
+    private var documentRevisions: [URL: DocumentRevision] = [:]
     private var semanticTokenTypes: [String] = []
     private var isServiceReady = false
     private var terminationDetail: String?
@@ -198,6 +199,8 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
     func openOrUpdateDocument(fileURL: URL, text: String) async throws {
         guard process != nil else { throw JDTLanguageServerError.notRunning }
         let fileURL = fileURL.standardizedFileURL
+        let revision = DocumentRevision(byteCount: text.utf8.count, contentDigest: Self.documentDigest(text))
+        guard documentRevisions[fileURL] != revision else { return }
         if let version = documentVersions[fileURL] {
             let nextVersion = version + 1
             documentVersions[fileURL] = nextVersion
@@ -225,10 +228,25 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
                 ])
             )
         }
+        documentRevisions[fileURL] = revision
     }
 
-    func closeDocument(fileURL: URL) async {
+    private static func documentDigest(_ text: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in text.utf8 { hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211 }
+        return hash
+    }
+
+    func retainDocuments(_ fileURLs: Set<URL>) async {
+        let retained = Set(fileURLs.map(\.standardizedFileURL))
+        for url in Array(documentVersions.keys) where !retained.contains(url) { closeDocumentNow(fileURL: url) }
+    }
+
+    func closeDocument(fileURL: URL) async { closeDocumentNow(fileURL: fileURL) }
+
+    private func closeDocumentNow(fileURL: URL) {
         let fileURL = fileURL.standardizedFileURL
+        documentRevisions.removeValue(forKey: fileURL)
         guard documentVersions.removeValue(forKey: fileURL) != nil else { return }
         try? sendNotification(
             method: "textDocument/didClose",
@@ -260,6 +278,9 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
             // Recognize declarations from the current text even when the server
             // has not supplied a matching document symbol yet. An empty caller
             // result must never change a declaration click into a definition jump.
+            if JavaEnumReferenceResolver.declaration(for: request) != nil {
+                return try await enumUsageTargets(params: params)
+            }
             if Self.isMethodDeclaration(
                 in: request.documentText,
                 atUTF16Offset: utf16Offset(for: request.position, in: request.documentText)
@@ -273,7 +294,8 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
             if Self.isMethodDeclaration(in: symbols, at: request.position) {
                 return try await incomingCallTargets(params: params)
             }
-            if Self.isEnumDeclaration(in: symbols, at: request.position) {
+            if Self.isEnumDeclaration(in: symbols, at: request.position)
+                || Self.isEnumMemberDeclaration(in: symbols, at: request.position) {
                 return try await enumUsageTargets(params: params)
             }
             let result = try await sendRequest(method: "textDocument/definition", params: params)
@@ -358,6 +380,20 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
                 return true
             }
             if let children = symbol["children"], isEnumDeclaration(in: children, at: position) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isEnumMemberDeclaration(in symbols: JSONValue, at position: JavaSourcePosition) -> Bool {
+        for symbol in symbols.arrayValue ?? [] {
+            if symbol["kind"]?.intValue == JavaSymbolKind.enumMember.rawValue,
+               let range = parseRange(symbol["selectionRange"]),
+               contains(range, position: position), position != range.end {
+                return true
+            }
+            if let children = symbol["children"], isEnumMemberDeclaration(in: children, at: position) {
                 return true
             }
         }
@@ -1041,6 +1077,7 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
         params: JSONValue,
         timeout: Duration = .seconds(15)
     ) async throws -> JSONValue {
+        try Task.checkCancellation()
         guard process != nil else { throw JDTLanguageServerError.notRunning }
         let id = nextRequestID
         nextRequestID += 1
@@ -1069,8 +1106,14 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
                 }
             }
         } onCancel: {
-            Task { await self.failRequest(id: id, error: CancellationError()) }
+            Task { await self.cancelRequest(id: id) }
         }
+    }
+
+    private func cancelRequest(id: Int) {
+        guard pendingRequests[id] != nil else { return }
+        try? sendNotification(method: "$/cancelRequest", params: .object(["id": .integer(id)]))
+        failRequest(id: id, error: CancellationError())
     }
 
     private func sendNotification(method: String, params: JSONValue) throws {
@@ -1207,6 +1250,7 @@ actor JDTLanguageServerSession: JavaLanguageServerSession {
         outputPipe = nil
         errorPipe = nil
         documentVersions = [:]
+        documentRevisions = [:]
     }
 
     private func parseLocations(_ value: JSONValue) -> [JavaNavigationTarget] {

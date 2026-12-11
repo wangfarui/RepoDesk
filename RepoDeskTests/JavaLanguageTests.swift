@@ -255,7 +255,7 @@ struct JavaLanguageTests {
         #expect(JavaIndexSettings.default.maximumJVMCount == 1)
         #expect(JavaIndexSettings.default.processorCountPerJVM == min(2, ProcessInfo.processInfo.activeProcessorCount))
         #expect(JavaIndexSettings.default.maximumHeapMegabytes == 2_048)
-        #expect(JavaIndexSettings.default.cacheLimitGigabytes == 10)
+        #expect(JavaIndexSettings.default.cacheLimitGigabytes == 3)
 
         let clamped = JavaIndexSettings(
             maximumJVMCount: 20,

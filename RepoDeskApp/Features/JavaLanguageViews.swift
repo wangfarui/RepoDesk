@@ -176,13 +176,14 @@ struct JavaIndexStatusView: View {
         if snapshot.failedRepositoryCount > 0 {
             return "Java 索引 \(snapshot.readyRepositoryCount)/\(snapshot.javaRepositoryCount) · \(snapshot.failedRepositoryCount) 失败"
         }
-        return "Java 索引已就绪 · \(snapshot.readyRepositoryCount)/\(snapshot.javaRepositoryCount)"
+        return snapshot.runningJVMCount > 0 ? "Java 语义服务已就绪"
+            : "Java 按需加载 · 缓存 \(snapshot.readyRepositoryCount)/\(snapshot.javaRepositoryCount)"
     }
 
     private var aggregateProgress: Double? {
         let snapshot = appState.javaIndexSnapshot
         guard snapshot.javaRepositoryCount > 0,
-              snapshot.readyRepositoryCount < snapshot.javaRepositoryCount else { return nil }
+              snapshot.indexingRepository != nil else { return nil }
         let completed = Double(snapshot.readyRepositoryCount)
         let current = snapshot.indexingRepository?.progress ?? 0
         return min(1, (completed + current) / Double(snapshot.javaRepositoryCount))
@@ -284,7 +285,7 @@ struct JavaIndexStatusView: View {
     private func phaseText(_ phase: JavaRepositoryIndexPhase) -> String {
         switch phase {
         case .notRequired: "非 Java 项目"
-        case .queued: "等待索引"
+        case .queued: "按需加载"
         case .starting: "正在启动"
         case .indexing: "正在索引"
         case .ready: "已就绪"
@@ -352,26 +353,18 @@ struct JavaNavigationResultsPopup: View {
                 ScrollView {
                     if filteredTargets.isEmpty {
                         ContentUnavailableView(
-                            "没有匹配结果",
+                            presentation.targets.isEmpty ? "未找到引用" : "没有匹配结果",
                             systemImage: "magnifyingglass"
                         )
                         .frame(maxWidth: .infinity, minHeight: 120)
                     } else {
                         LazyVStack(spacing: 0) {
-                            ForEach(filteredTargets) { target in
-                                Button {
-                                    selectedTargetID = target.id
-                                    open(target)
-                                } label: {
-                                    JavaUsageTargetRow(
-                                        target: target,
-                                        isSelected: selectedTargetID == target.id,
-                                        fileColumnWidth: fileColumnWidth
-                                    )
+                            if presentation.targets.first?.kind == .enumMember {
+                                ForEach(enumReferenceFiles, id: \.self) { file in
+                                    enumReferenceGroup(file)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier(targetAccessibilityIdentifier(target))
-                                .id(target.id)
+                            } else {
+                                ForEach(filteredTargets) { target in targetButton(target) }
                             }
                         }
                     }
@@ -442,6 +435,37 @@ struct JavaNavigationResultsPopup: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 34)
+    }
+
+    private var enumReferenceFiles: [URL] {
+        Array(Set(filteredTargets.map(\.fileURL))).sorted { $0.path < $1.path }
+    }
+
+    private func enumReferenceGroup(_ file: URL) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(file.lastPathComponent).font(.caption.weight(.semibold))
+                Text(file.deletingLastPathComponent().path)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            ForEach(filteredTargets.filter { $0.fileURL == file }) { target in targetButton(target) }
+        }
+    }
+
+    private func targetButton(_ target: JavaNavigationTarget) -> some View {
+        Button {
+            selectedTargetID = target.id
+            open(target)
+        } label: {
+            JavaUsageTargetRow(target: target, isSelected: selectedTargetID == target.id,
+                               fileColumnWidth: fileColumnWidth)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(targetAccessibilityIdentifier(target))
+        .id(target.id)
     }
 
     private var searchBar: some View {

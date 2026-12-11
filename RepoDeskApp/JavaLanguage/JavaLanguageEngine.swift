@@ -27,10 +27,17 @@ protocol JavaLanguageProviding: Sendable {
         text: String
     ) async -> [JavaSemanticToken]
     func notifyFilesChanged(_ fileURLs: [URL]) async
+    func retainDocuments(_ fileURLs: Set<URL>) async
+    func releaseUnusedResources() async
     func setBackgroundIndexingPaused(_ paused: Bool) async
     func rebuildIndex(repositoryID: RegisteredRepository.ID) async
     func clearUnusedCaches() async
     func shutdown() async
+}
+
+extension JavaLanguageProviding {
+    func retainDocuments(_ fileURLs: Set<URL>) async {}
+    func releaseUnusedResources() async {}
 }
 
 actor JavaLanguageEngine: JavaLanguageProviding {
@@ -52,6 +59,13 @@ actor JavaLanguageEngine: JavaLanguageProviding {
     private let backgroundDelay: Duration
     private let foregroundIdleTimeout: Duration
 
+    private var activeSemanticRequests = 0
+    private var lastPublishedSnapshot: JavaIndexSnapshot?
+    private var totalCacheBytes: Int64 = 0
+    private var requestedRepositoryIDs: Set<RegisteredRepository.ID> = []
+    private var openDocuments: [RegisteredRepository.ID: Set<URL>] = [:]
+    private var workspaceGeneration = UUID()
+    private var currentWorkspaceSignature: String?
     private var settings: JavaIndexSettings
     private var descriptors: [RegisteredRepository.ID: JavaRepositoryDescriptor] = [:]
     private var states: [RegisteredRepository.ID: JavaRepositoryIndexState] = [:]
@@ -73,7 +87,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         detector: any JavaProjectDetecting = FileSystemJavaProjectDetector(),
         cacheStore: JavaLanguageCacheStore = JavaLanguageCacheStore(),
         backgroundDelay: Duration = .seconds(10),
-        foregroundIdleTimeout: Duration = .seconds(300),
+        foregroundIdleTimeout: Duration = .seconds(900),
         sessionFactory: @escaping JavaLanguageServerFactory = { JDTLanguageServerSession() }
     ) {
         self.settings = settings
@@ -99,7 +113,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         guard self.settings != settings else { return }
         self.settings = settings
         await stopAllSessions(requeueReady: true)
-        trimCaches()
+        await trimCaches()
         schedule()
     }
 
@@ -110,7 +124,17 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         mavenUserSettingsFile: String?,
         mavenLocalRepositoryURL: URL? = nil
     ) async {
+        let signature = (workspaceURL?.standardizedFileURL.path ?? "") + "|"
+            + repositories.map { "\($0.id):\($0.relativePath)" }.sorted().joined(separator: "|")
+            + "|\(projectJavaHome ?? "")|\(mavenUserSettingsFile ?? "")|\(mavenLocalRepositoryURL?.path ?? "")"
+        guard signature != currentWorkspaceSignature else { return }
+        currentWorkspaceSignature = signature
+        let generation = UUID()
+        workspaceGeneration = generation
         await stopAllSessions(requeueReady: false)
+        guard workspaceGeneration == generation else { return }
+        requestedRepositoryIDs = []
+        openDocuments = [:]
         descriptors = [:]
         states = [:]
         repositoryGitRevisions = [:]
@@ -152,6 +176,14 @@ actor JavaLanguageEngine: JavaLanguageProviding {
             }
         }.value
 
+        let cacheStore = self.cacheStore
+        let usage = await Task.detached(priority: .utility) {
+            (cacheStore.totalBytes(), Dictionary(uniqueKeysWithValues: discovered.map {
+                ($0.id, cacheStore.bytes(for: $0.repositoryURL))
+            }))
+        }.value
+        guard workspaceGeneration == generation else { return }
+        totalCacheBytes = usage.0
         for descriptor in discovered {
             descriptors[descriptor.id] = descriptor
             let gitState = Self.gitHeadState(repositoryURL: descriptor.repositoryURL)
@@ -175,7 +207,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
                 progress: nil,
                 detail: nil,
                 branchName: gitState.branchName,
-                cacheBytes: cacheStore.bytes(for: descriptor.repositoryURL)
+                cacheBytes: usage.1[descriptor.id] ?? 0
             )
         }
         backgroundStartNotBefore = ContinuousClock.now.advanced(by: backgroundDelay)
@@ -185,6 +217,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
 
     func prioritize(repositoryID: RegisteredRepository.ID) async {
         guard descriptors[repositoryID]?.isJavaProject == true else { return }
+        requestedRepositoryIDs.insert(repositoryID)
         foregroundRepositoryID = repositoryID
         resetForegroundIdleTimer(repositoryID: repositoryID)
         if sessions[repositoryID] == nil, indexTasks[repositoryID] == nil {
@@ -204,7 +237,10 @@ actor JavaLanguageEngine: JavaLanguageProviding {
     ) async -> [JavaNavigationTarget] {
         guard let session = await readySession(repositoryID: repositoryID) else { return [] }
         resetForegroundIdleTimer(repositoryID: repositoryID)
+        activeSemanticRequests += 1
+        defer { activeSemanticRequests -= 1 }
         do {
+            openDocuments[repositoryID, default: []].insert(request.fileURL.standardizedFileURL)
             return try await session.navigationTargets(for: request)
         } catch {
             states[repositoryID]?.detail = error.localizedDescription
@@ -215,6 +251,8 @@ actor JavaLanguageEngine: JavaLanguageProviding {
 
     func searchSymbols(_ request: JavaSymbolSearchRequest) async -> [JavaNavigationTarget] {
         guard let session = await readySession(repositoryID: request.repositoryID) else { return [] }
+        activeSemanticRequests += 1
+        defer { activeSemanticRequests -= 1 }
         do {
             return try await session.searchSymbols(query: request.query, scope: request.scope)
         } catch {
@@ -229,18 +267,55 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         fileURL: URL,
         text: String
     ) async -> [JavaSemanticToken] {
-        guard let session = await readySession(repositoryID: repositoryID) else { return [] }
+        // Syntax highlighting is available immediately. Semantic coloring reuses a
+        // live service, but never imports an entire project merely to color a file.
+        guard states[repositoryID]?.phase == .ready, let session = sessions[repositoryID]?.session else { return [] }
+        resetForegroundIdleTimer(repositoryID: repositoryID)
+        activeSemanticRequests += 1
+        defer { activeSemanticRequests -= 1 }
         do {
+            openDocuments[repositoryID, default: []].insert(fileURL.standardizedFileURL)
             return try await session.semanticTokens(fileURL: fileURL, text: text)
         } catch {
             return []
         }
     }
 
+    func releaseUnusedResources() async {
+        guard activeSemanticRequests == 0, indexTasks.isEmpty else { return }
+        foregroundRepositoryID = nil
+        requestedRepositoryIDs.removeAll()
+        openDocuments.removeAll()
+        await stopAllSessions(requeueReady: false)
+        publishSnapshot()
+    }
+
+    func retainDocuments(_ fileURLs: Set<URL>) async {
+        let retained = Set(fileURLs.map(\.standardizedFileURL))
+        for (repositoryID, documents) in openDocuments {
+            let removed = documents.subtracting(retained)
+            openDocuments[repositoryID] = documents.intersection(retained)
+            if let session = sessions[repositoryID]?.session {
+                for url in removed { await session.closeDocument(fileURL: url) }
+            }
+        }
+        if activeSemanticRequests == 0 {
+            for slot in sessions.values { await slot.session.retainDocuments(retained) }
+        }
+        if retained.allSatisfy({ $0.pathExtension.lowercased() != "java" }) {
+            await releaseUnusedResources()
+        }
+    }
+
     func notifyFilesChanged(_ fileURLs: [URL]) async {
         guard !fileURLs.isEmpty else { return }
         for descriptor in descriptors.values where descriptor.isJavaProject {
-            let relevant = fileURLs.filter(descriptor.containsOwnedFile)
+            let relevant = fileURLs.filter {
+                descriptor.containsOwnedFile($0) && ($0.standardizedFileURL.path == descriptor.repositoryURL.path
+                    || $0.pathExtension.lowercased() == "java"
+                    || ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"].contains($0.lastPathComponent)
+                    || $0.pathExtension.isEmpty || $0.path.contains("/.git/"))
+            }
             guard !relevant.isEmpty else { continue }
             var requiresProjectReload = relevant.contains {
                 let name = $0.lastPathComponent
@@ -265,9 +340,10 @@ actor JavaLanguageEngine: JavaLanguageProviding {
                 if requiresProjectReload {
                     indexTasks[descriptor.id]?.task.cancel()
                     indexTasks[descriptor.id] = nil
-                    if let session = sessions.removeValue(forKey: descriptor.id)?.session {
+                    if let slot = sessions.removeValue(forKey: descriptor.id) {
                         sessionEventTasks.removeValue(forKey: descriptor.id)?.cancel()
-                        await session.shutdown()
+                        await slot.session.shutdown()
+            cacheStore.endUse(token: slot.generation)
                     }
                 }
             }
@@ -291,11 +367,13 @@ actor JavaLanguageEngine: JavaLanguageProviding {
 
     func rebuildIndex(repositoryID: RegisteredRepository.ID) async {
         guard let descriptor = descriptors[repositoryID], descriptor.isJavaProject else { return }
+        requestedRepositoryIDs.insert(repositoryID)
         indexTasks[repositoryID]?.task.cancel()
         indexTasks[repositoryID] = nil
         sessionEventTasks.removeValue(forKey: repositoryID)?.cancel()
-        if let session = sessions.removeValue(forKey: repositoryID)?.session {
-            await session.shutdown()
+        if let slot = sessions.removeValue(forKey: repositoryID) {
+            await slot.session.shutdown()
+            cacheStore.endUse(token: slot.generation)
         }
         try? cacheStore.removeCache(for: descriptor.repositoryURL)
         states[repositoryID]?.phase = .queued
@@ -308,11 +386,13 @@ actor JavaLanguageEngine: JavaLanguageProviding {
     func clearUnusedCaches() async {
         let activeURLs = Set(sessions.keys.compactMap { descriptors[$0]?.repositoryURL })
         _ = cacheStore.trim(to: 0, excluding: activeURLs)
-        refreshCacheSizes()
+        await refreshCacheSizes()
         publishSnapshot()
     }
 
     func shutdown() async {
+        currentWorkspaceSignature = nil
+        workspaceGeneration = UUID()
         await stopAllSessions(requeueReady: false)
         descriptors = [:]
         states = [:]
@@ -329,6 +409,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         guard availableSlots > 0 else { return }
         let candidates = states.values.filter {
             ($0.phase == .queued || $0.phase == .stale)
+                && requestedRepositoryIDs.contains($0.repositoryID)
                 && indexTasks[$0.repositoryID] == nil
                 && sessions[$0.repositoryID] == nil
                 && (!isBackgroundIndexingPaused || $0.repositoryID == foregroundRepositoryID)
@@ -369,13 +450,18 @@ actor JavaLanguageEngine: JavaLanguageProviding {
     private func readySession(
         repositoryID: RegisteredRepository.ID
     ) async -> (any JavaLanguageServerSession)? {
+        guard !Task.isCancelled else { return nil }
         await prioritize(repositoryID: repositoryID)
         if states[repositoryID]?.phase == .ready,
            let session = sessions[repositoryID]?.session {
             return session
         }
-        guard let startupTask = indexTasks[repositoryID]?.task else { return nil }
-        await startupTask.value
+        while indexTasks[repositoryID] != nil {
+            guard !Task.isCancelled else { return nil }
+            if states[repositoryID]?.phase == .ready { return sessions[repositoryID]?.session }
+            if states[repositoryID]?.phase == .failed { return nil }
+            do { try await Task.sleep(for: .milliseconds(20)) } catch { return nil }
+        }
         guard states[repositoryID]?.phase == .ready else { return nil }
         return sessions[repositoryID]?.session
     }
@@ -395,6 +481,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         }
         let session = sessionFactory()
         guard indexTasks[repositoryID]?.generation == generation else { return }
+        cacheStore.beginUse(repositoryURL: descriptor.repositoryURL, token: generation)
         sessions[repositoryID] = SessionSlot(generation: generation, session: session)
         let events = session.events
         sessionEventTasks[repositoryID] = Task { [weak self] in
@@ -441,7 +528,11 @@ actor JavaLanguageEngine: JavaLanguageProviding {
             states[repositoryID]?.phase = .ready
             states[repositoryID]?.progress = 1
             states[repositoryID]?.detail = "Java 索引已就绪"
-            states[repositoryID]?.cacheBytes = cacheStore.bytes(for: descriptor.repositoryURL)
+            let cacheStore = self.cacheStore
+            let measuredBytes = await Task.detached(priority: .utility) {
+                cacheStore.bytes(for: descriptor.repositoryURL)
+            }.value
+            states[repositoryID]?.cacheBytes = measuredBytes
             cacheStore.touch(repositoryURL: descriptor.repositoryURL)
             publishSnapshot()
         } catch is CancellationError {
@@ -451,6 +542,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
                 states[repositoryID]?.detail = "等待后台索引"
             }
             await session.shutdown()
+            cacheStore.endUse(token: generation)
             removeSession(repositoryID, generation: generation)
         } catch {
             if isCurrentGeneration(generation, for: repositoryID) {
@@ -459,17 +551,19 @@ actor JavaLanguageEngine: JavaLanguageProviding {
                 states[repositoryID]?.detail = error.localizedDescription
             }
             await session.shutdown()
+            cacheStore.endUse(token: generation)
             removeSession(repositoryID, generation: generation)
             publishSnapshot()
         }
         finishIndexTask(repositoryID, generation: generation)
-        if repositoryID != foregroundRepositoryID,
+        if repositoryID != foregroundRepositoryID, settings.maximumJVMCount == 1,
            sessions[repositoryID]?.generation == generation,
            let slot = sessions.removeValue(forKey: repositoryID) {
             sessionEventTasks.removeValue(forKey: repositoryID)?.cancel()
             await slot.session.shutdown()
+            cacheStore.endUse(token: slot.generation)
         }
-        trimCaches()
+        await trimCaches()
         schedule(ignoringBackgroundDelay: true)
     }
 
@@ -513,6 +607,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
                 // A retained ready/warm session can exit after indexing has completed.
                 // Remove it immediately so navigation cannot keep using a dead server.
                 sessions[repositoryID] = nil
+                cacheStore.endUse(token: generation)
                 sessionEventTasks.removeValue(forKey: repositoryID)?.cancel()
                 if states[repositoryID]?.phase != .notRequired {
                     states[repositoryID]?.phase = .failed
@@ -530,8 +625,9 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         indexTasks[victim]?.task.cancel()
         indexTasks[victim] = nil
         sessionEventTasks.removeValue(forKey: victim)?.cancel()
-        if let session = sessions.removeValue(forKey: victim)?.session {
-            await session.shutdown()
+        if let slot = sessions.removeValue(forKey: victim) {
+            await slot.session.shutdown()
+            cacheStore.endUse(token: slot.generation)
         }
         if states[victim]?.phase != .ready {
             states[victim]?.phase = .queued
@@ -543,7 +639,7 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         foregroundReleaseTask?.cancel()
         foregroundReleaseTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: self?.foregroundIdleTimeout ?? .seconds(300))
+                try await Task.sleep(for: self?.foregroundIdleTimeout ?? .seconds(900))
             } catch {
                 return
             }
@@ -554,15 +650,15 @@ actor JavaLanguageEngine: JavaLanguageProviding {
 
     private func releaseForegroundIfIdle(repositoryID: RegisteredRepository.ID) async {
         guard foregroundRepositoryID == repositoryID else { return }
-        if indexTasks[repositoryID] != nil {
+        if !indexTasks.isEmpty || activeSemanticRequests > 0 {
             resetForegroundIdleTimer(repositoryID: repositoryID)
             return
         }
         foregroundRepositoryID = nil
         foregroundReleaseTask = nil
-        if let session = sessions.removeValue(forKey: repositoryID)?.session {
-            sessionEventTasks.removeValue(forKey: repositoryID)?.cancel()
-            await session.shutdown()
+        if activeSemanticRequests == 0 {
+            await stopAllSessions(requeueReady: false)
+            openDocuments.removeAll()
         }
         publishSnapshot()
         schedule(ignoringBackgroundDelay: true)
@@ -580,8 +676,10 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         sessionEventTasks = [:]
         let existingSessions = sessions
         sessions = [:]
+        openDocuments.removeAll()
         for slot in existingSessions.values {
             await slot.session.shutdown()
+            cacheStore.endUse(token: slot.generation)
         }
         if requeueReady {
             for id in states.keys where states[id]?.phase != .notRequired {
@@ -591,18 +689,29 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         }
     }
 
-    private func trimCaches() {
+    private func trimCaches() async {
         let activeURLs = Set(sessions.keys.compactMap { descriptors[$0]?.repositoryURL })
         let maximumBytes = Int64(settings.cacheLimitGigabytes) * 1_024 * 1_024 * 1_024
-        _ = cacheStore.trim(to: maximumBytes, excluding: activeURLs)
-        refreshCacheSizes()
+        let cacheStore = self.cacheStore
+        let generation = workspaceGeneration
+        let total = await Task.detached(priority: .utility) {
+            cacheStore.trim(to: maximumBytes, excluding: activeURLs)
+        }.value
+        guard workspaceGeneration == generation else { return }
+        totalCacheBytes = total
         publishSnapshot()
     }
 
-    private func refreshCacheSizes() {
-        for descriptor in descriptors.values {
-            states[descriptor.id]?.cacheBytes = cacheStore.bytes(for: descriptor.repositoryURL)
-        }
+    private func refreshCacheSizes() async {
+        let cacheStore = self.cacheStore
+        let descriptors = Array(self.descriptors.values)
+        let generation = workspaceGeneration
+        let usage = await Task.detached(priority: .utility) {
+            (cacheStore.totalBytes(), descriptors.map { ($0.id, cacheStore.bytes(for: $0.repositoryURL)) })
+        }.value
+        guard workspaceGeneration == generation else { return }
+        totalCacheBytes = usage.0
+        for (id, bytes) in usage.1 { states[id]?.cacheBytes = bytes }
     }
 
     private func isCurrentGeneration(
@@ -623,17 +732,12 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         let ordered = states.values.sorted {
             $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
         }
-        eventContinuation.yield(
-            .snapshot(
-                JavaIndexSnapshot(
-                    repositories: ordered,
-                    activeRepositoryID: foregroundRepositoryID,
-                    runningJVMCount: sessions.count,
-                    cacheBytes: cacheStore.totalBytes(),
-                    isBackgroundIndexingPaused: isBackgroundIndexingPaused
-                )
-            )
-        )
+        let snapshot = JavaIndexSnapshot(repositories: ordered, activeRepositoryID: foregroundRepositoryID,
+            runningJVMCount: sessions.count, cacheBytes: totalCacheBytes,
+            isBackgroundIndexingPaused: isBackgroundIndexingPaused)
+        guard snapshot != lastPublishedSnapshot else { return }
+        lastPublishedSnapshot = snapshot
+        eventContinuation.yield(.snapshot(snapshot))
     }
 
     private static func isSameOrDescendant(_ candidate: URL, of root: URL) -> Bool {
@@ -669,10 +773,17 @@ actor JavaLanguageEngine: JavaLanguageProviding {
         }
         let reference = head.dropFirst("ref:".count)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let revision = ((try? String(
-            contentsOf: gitDirectoryURL.appendingPathComponent(reference),
-            encoding: .utf8
-        )) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var commonDirectoryURL = gitDirectoryURL
+        if let common = try? String(contentsOf: gitDirectoryURL.appendingPathComponent("commondir"), encoding: .utf8) {
+            commonDirectoryURL = URL(fileURLWithPath: common.trimmingCharacters(in: .whitespacesAndNewlines),
+                                     relativeTo: gitDirectoryURL).standardizedFileURL
+        }
+        var revision = ((try? String(contentsOf: commonDirectoryURL.appendingPathComponent(reference), encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if revision.isEmpty, let packed = try? String(contentsOf: commonDirectoryURL.appendingPathComponent("packed-refs"), encoding: .utf8) {
+            revision = packed.split(separator: "\n").first(where: { $0.hasSuffix(" " + reference) })
+                .map { String($0.split(separator: " ").first ?? "") } ?? ""
+        }
         let branchName = reference.hasPrefix("refs/heads/")
             ? String(reference.dropFirst("refs/heads/".count))
             : reference
