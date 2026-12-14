@@ -74,6 +74,18 @@ enum VerifyInteractionResponsiveness {
         try await waitUntil { !state.isSearchingText && state.textSearchResults.first?.lineText == "new-final" }
         let cancelled = await search.cancelledQueries
         try require(cancelled.contains("old") && !state.textSearchResultsAreStale, "Old search is not cancelled or overwrites the new query")
+        state.searchWorkspaceText(query: "new", fileFilter: WorkspaceTextSearchFileFilter(extensions: ["java"]))
+        try require(state.textSearchResultsAreStale, "Changing only file types left old results actionable")
+        try await waitUntil { !state.isSearchingText }
+        try require(state.textSearchResults.isEmpty && !state.textSearchResultsAreStale,
+                    "Changing only file types did not replace old results with an empty result")
+        state.searchWorkspaceText(query: "new", fileFilter: WorkspaceTextSearchFileFilter(extensions: ["txt"]))
+        try await waitUntil { state.textSearchResults.first?.lineText == "new-partial" }
+        state.searchWorkspaceText(query: "new", fileFilter: WorkspaceTextSearchFileFilter(extensions: ["xml"]))
+        try await waitUntil { !state.isSearchingText }
+        try require(state.textSearchResults.isEmpty, "An obsolete file-type scan overwrote the newer filter")
+        state.searchWorkspaceText(query: "new")
+        try await waitUntil { !state.isSearchingText && state.textSearchResults.first?.lineText == "new-final" }
         state.searchWorkspaceText(query: "dismiss")
         try await waitUntil { state.textSearchResults.first?.lineText == "dismiss-partial" }
         state.cancelSearches()

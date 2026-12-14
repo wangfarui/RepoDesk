@@ -10,6 +10,7 @@ struct WorkspaceTextSearchResult: Equatable, Identifiable, Sendable {
 
 protocol WorkspaceTextSearching: Sendable {
     func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope,
+                fileFilter: WorkspaceTextSearchFileFilter,
                 onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void) async -> [WorkspaceTextSearchResult]
     func search(in workspaceURL: URL, query: String, limit: Int) async -> [WorkspaceTextSearchResult]
     func search(
@@ -21,9 +22,23 @@ protocol WorkspaceTextSearching: Sendable {
 extension WorkspaceTextSearching {
     func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope,
                 onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void) async -> [WorkspaceTextSearchResult] {
-        await search(in: workspaceURL, query: query, limit: limit, onUpdate: { results in
-            onUpdate(results.filter { scope.contains($0.fileURL) })
-        }).filter { scope.contains($0.fileURL) }
+        await search(in: workspaceURL, query: query, limit: limit, scope: scope,
+                     fileFilter: WorkspaceTextSearchFileFilter(), onUpdate: onUpdate)
+    }
+
+    func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope,
+                fileFilter: WorkspaceTextSearchFileFilter,
+                onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void) async -> [WorkspaceTextSearchResult] {
+        // Compatibility for simple search providers. Filter before applying the caller's limit.
+        guard limit > 0 else { return [] }
+        let results = await search(in: workspaceURL, query: query, limit: Int.max, onUpdate: { results in
+            onUpdate(Array(results.lazy.filter {
+                scope.contains($0.fileURL) && fileFilter.contains($0.fileURL)
+            }.prefix(limit)))
+        })
+        return Array(results.lazy.filter {
+            scope.contains($0.fileURL) && fileFilter.contains($0.fileURL)
+        }.prefix(limit))
     }
 
     func search(
@@ -37,9 +52,6 @@ extension WorkspaceTextSearching {
 }
 
 struct FileSystemWorkspaceTextSearch: WorkspaceTextSearching {
-    private static let skippedDirectories: Set<String> = [
-        ".git", ".gradle", ".idea", "build", "node_modules", "target"
-    ]
     private static let maximumSearchFileSize = 10_000_000
 
     func search(in workspaceURL: URL, query: String, limit: Int = 300) async -> [WorkspaceTextSearchResult] {
@@ -55,6 +67,7 @@ struct FileSystemWorkspaceTextSearch: WorkspaceTextSearching {
     }
 
     func search(in workspaceURL: URL, query: String, limit: Int, scope: RepositoryFileScope,
+                fileFilter: WorkspaceTextSearchFileFilter,
                 onUpdate: @escaping @Sendable ([WorkspaceTextSearchResult]) -> Void) async -> [WorkspaceTextSearchResult] {
         guard !Task.isCancelled else { return [] }
         let worker = Task.detached(priority: .userInitiated) {
@@ -86,6 +99,7 @@ struct FileSystemWorkspaceTextSearch: WorkspaceTextSearching {
                     continue
                 }
                 guard values.isRegularFile == true,
+                      fileFilter.contains(url),
                       (values.fileSize ?? 0) <= Self.maximumSearchFileSize,
                       let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                       (!Self.isBinary(data) || Self.isUTF16(data)),

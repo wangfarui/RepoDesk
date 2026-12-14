@@ -23,6 +23,16 @@ swiftc \
 
 "${project_dir}/build/verify-branch-name-hover"
 
+swiftc -parse-as-library -Xcc "-fmodules-cache-path=${module_cache}" \
+  -strict-concurrency=complete -warnings-as-errors \
+  "${project_dir}/RepoDeskApp/Files/RepositoryFileScope.swift" \
+  "${project_dir}/RepoDeskApp/Files/WorkspaceTextSearch.swift" \
+  "${project_dir}/RepoDeskApp/Files/WorkspaceTextSearchPresentation.swift" \
+  "${project_dir}/RepoDeskApp/Files/WorkspaceTextSearchSession.swift" \
+  "${project_dir}/scripts/verify-workspace-text-search.swift" \
+  -o "${project_dir}/build/verify-workspace-text-search"
+"${project_dir}/build/verify-workspace-text-search"
+
 swiftc \
   -Xcc "-fmodules-cache-path=${module_cache}" \
   -strict-concurrency=complete \
@@ -58,7 +68,7 @@ swiftc \
   -emit-module-path "${project_dir}/build/RepoDesk.swiftmodule" \
   -o "${project_dir}/build/libRepoDesk.dylib"
 
-for verification in verify-repository-files-boundary verify-resource-performance verify-workspace-refresh-isolation verify-editor-incremental-highlighting; do
+for verification in verify-workspace-text-search-session verify-repository-files-boundary verify-resource-performance verify-workspace-refresh-isolation verify-editor-incremental-highlighting; do
   swiftc -parse-as-library -Xcc "-fmodules-cache-path=${module_cache}" \
     -strict-concurrency=complete -warnings-as-errors \
     -I "${project_dir}/build" -L "${project_dir}/build" -lRepoDesk \

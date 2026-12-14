@@ -155,7 +155,11 @@ final class AppState {
     var workspace: WorkspaceSummary?
     var repositories: [RegisteredRepository]
     var selectedRepositoryID: RegisteredRepository.ID?
-    var navigationContext: NavigationContext = .workspace
+    var navigationContext: NavigationContext = .workspace {
+        didSet {
+            if navigationContext != oldValue, !preservesTextSearchScopeDuringNavigation { resetWorkspaceTextSearchSession() }
+        }
+    }
     var selectedSection: AppSection
     var lastRefreshed: Date?
     var recentWorkspaces: [RecentWorkspace]
@@ -381,6 +385,8 @@ final class AppState {
     var fileSearchResults: [WorkspaceFileEntry] = []
     var isSearchingFiles = false
     var textSearchResults: [WorkspaceTextSearchResult] = []
+    let textSearchSession = WorkspaceTextSearchSession()
+    @ObservationIgnored private var preservesTextSearchScopeDuringNavigation = false
     var isSearchingText = false
     var textSearchResultsAreStale = false
     var fileSearchResultsAreStale = false
@@ -953,6 +959,7 @@ final class AppState {
         cancelSearches()
         fileSearchResults = []
         textSearchResults = []
+        textSearchSession.reset()
         isSearchingFiles = false
         isSearchingText = false
         rememberedChangeSelections = [:]
@@ -1227,7 +1234,10 @@ final class AppState {
     func selectRepository(_ id: RegisteredRepository.ID) {
         guard repositories.contains(where: { $0.id == id }) else { return }
         let repositoryChanged = selectedRepositoryID != id
-        if repositoryChanged { cancelSearches() }
+        if repositoryChanged {
+            cancelFileSearch()
+            if isRepositoryContext, !preservesTextSearchScopeDuringNavigation { cancelWorkspaceTextSearch() }
+        }
         let rememberedSelection = rememberedChangeSelections[id]
         let changesSelectionChanged = selectedChangeRepositoryID != id
             || selectedChange != rememberedSelection
@@ -1295,12 +1305,16 @@ final class AppState {
             trimFileTreesToCurrentScope()
             Task { await reloadExpandedFileDirectories() }
         }
+        if !preservesTextSearchScopeDuringNavigation { prepareWorkspaceTextSearch(useCurrentContext: true) }
         persistWindowState()
     }
 
     func selectWorkspaceContext() {
-        cancelSearches()
         let contextChanged = navigationContext != .workspace
+        if contextChanged {
+            cancelFileSearch()
+            if !preservesTextSearchScopeDuringNavigation { cancelWorkspaceTextSearch() }
+        }
         if contextChanged {
             persistWindowState()
         }
@@ -1318,6 +1332,7 @@ final class AppState {
             trimFileTreesToCurrentScope()
             Task { await reloadExpandedFileDirectories() }
         }
+        if !preservesTextSearchScopeDuringNavigation { prepareWorkspaceTextSearch(useCurrentContext: true) }
         persistWindowState()
     }
 
@@ -4767,13 +4782,44 @@ final class AppState {
     }
 
     func cancelSearches() {
+        cancelFileSearch()
+        cancelWorkspaceTextSearch()
+    }
+
+    func cancelFileSearch() {
         fileSearchTask?.cancel()
-        textSearchTask?.cancel()
         fileSearchRequestID = nil
-        textSearchRequestID = nil
         isSearchingFiles = false
-        isSearchingText = false
         activeFileSearchQuery = ""
+    }
+
+    private func cancelWorkspaceTextSearch() {
+        textSearchTask?.cancel()
+        textSearchRequestID = nil
+        isSearchingText = false
+    }
+
+    private func resetWorkspaceTextSearchSession() {
+        cancelWorkspaceTextSearch()
+        textSearchSession.reset()
+        textSearchResults = []
+        textSearchResultsAreStale = false
+    }
+
+    func prepareWorkspaceTextSearch(useCurrentContext: Bool = false) {
+        let scope = useCurrentContext ? fileBrowsingScope : (textSearchSession.scope ?? fileBrowsingScope)
+        if textSearchSession.prepare(scope: scope) {
+            cancelWorkspaceTextSearch()
+            textSearchResults = []
+            textSearchResultsAreStale = false
+        }
+    }
+
+    func openWorkspaceTextSearchResult(_ result: WorkspaceTextSearchResult) {
+        preservesTextSearchScopeDuringNavigation = true
+        defer { preservesTextSearchScopeDuringNavigation = false }
+        selectFile(result.fileURL, line: result.line)
+        selectSection(.files)
     }
 
     func searchFiles(query: String) {
@@ -4803,9 +4849,14 @@ final class AppState {
         }
     }
 
-    func searchWorkspaceText(query: String) {
-        textSearchTask?.cancel()
-        guard let searchRootURL = visibleWorkspaceRootURL, let scope = fileBrowsingScope else { return }
+    static let textSearchResultLimit = 300
+
+    func searchWorkspaceText(query: String, fileFilter: WorkspaceTextSearchFileFilter = WorkspaceTextSearchFileFilter()) {
+        prepareWorkspaceTextSearch()
+        guard textSearchSession.updateCriteria(query: query, fileFilter: fileFilter) else { return }
+        cancelWorkspaceTextSearch()
+        guard let scope = textSearchSession.scope else { return }
+        let searchRootURL = scope.rootURL
         let requestID = UUID()
         textSearchRequestID = requestID
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -4821,11 +4872,11 @@ final class AppState {
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             guard !Task.isCancelled, textSearchRequestID == requestID else { return }
             let results = await workspaceTextSearch.search(
-                in: searchRootURL, query: query, limit: 300, scope: scope,
+                in: searchRootURL, query: query, limit: Self.textSearchResultLimit, scope: scope, fileFilter: fileFilter,
                 onUpdate: { [weak self] results in
                     Task { @MainActor [weak self] in
                         guard let self, self.textSearchRequestID == requestID,
-                              self.isSearchingText, self.visibleWorkspaceRootURL == searchRootURL else { return }
+                              self.isSearchingText, self.textSearchSession.scope == scope else { return }
                         guard self.textSearchResultsAreStale || results.count >= self.textSearchResults.count else { return }
                         self.textSearchResults = results
                         self.textSearchResultsAreStale = false
@@ -4833,7 +4884,7 @@ final class AppState {
                 }
             )
             guard !Task.isCancelled, textSearchRequestID == requestID,
-                  visibleWorkspaceRootURL == searchRootURL else { return }
+                  textSearchSession.scope == scope else { return }
             textSearchResults = results
             textSearchResultsAreStale = false
             isSearchingText = false

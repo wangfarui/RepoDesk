@@ -2258,7 +2258,7 @@ struct FileNameSearchSheet: View {
             appState.searchFiles(query: "")
             isQueryFocused = true
         }
-        .onDisappear { appState.cancelSearches() }
+        .onDisappear { appState.cancelFileSearch() }
         .onChange(of: appState.fileSearchResults) {
             selection.clamp(toCount: appState.fileSearchResults.count)
         }
@@ -2272,136 +2272,6 @@ struct FileNameSearchSheet: View {
     private func openSelectedResult() {
         guard appState.fileSearchResults.indices.contains(selection.index) else { return }
         appState.selectFile(appState.fileSearchResults[selection.index].url)
-        appState.selectSection(.files)
-        dismiss()
-    }
-
-    private func relativePath(for url: URL) -> String {
-        guard let rootPath = appState.visibleWorkspaceRootURL?.standardizedFileURL.path else { return url.path }
-        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-        return url.path.hasPrefix(prefix) ? String(url.path.dropFirst(prefix.count)) : url.path
-    }
-
-    private var searchScopeLabel: String {
-        appState.isWorkspaceContext ? "工作区" : (appState.selectedRepository?.name ?? "Repository")
-    }
-}
-
-@MainActor
-struct FullTextSearchSheet: View {
-    @Bindable var appState: AppState
-    @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-    @State private var selection = SearchResultSelection()
-    @FocusState private var isQueryFocused: Bool
-
-    var body: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Text("全文检索")
-                    .fontWeight(.semibold)
-                Spacer()
-                Text(searchScopeLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            TextField("搜索文件内容", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .focused($isQueryFocused)
-                .onChange(of: query) { _, value in
-                    selection.reset()
-                    appState.searchWorkspaceText(query: value)
-                }
-                .onSubmit { openSelectedResult() }
-
-            HStack(spacing: 8) {
-                if appState.isSearchingText {
-                    ProgressView().controlSize(.small)
-                    Text(appState.textSearchResultsAreStale ? "正在更新，暂保留上次结果…" : "正在搜索…")
-                } else if !query.isEmpty {
-                    Text("\(appState.textSearchResults.count) 个结果")
-                }
-                Spacer()
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            .frame(height: 18)
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 3) {
-                        ForEach(Array(appState.textSearchResults.enumerated()), id: \.element.id) { index, result in
-                            Button {
-                                selection.index = index
-                                openSelectedResult()
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        FileTypeIcon(path: result.fileURL.path)
-                                        Text(result.fileURL.lastPathComponent)
-                                            .fontWeight(index == selection.index ? .semibold : .regular)
-                                        Text(":\(result.line)")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        Spacer(minLength: 0)
-                                    }
-                                    Text(result.lineText.isEmpty ? " " : result.lineText)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                    Text(relativePath(for: result.fileURL))
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(8)
-                                .contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
-                            .background(
-                                index == selection.index ? Color.accentColor.opacity(0.16) : .clear,
-                                in: .rect(cornerRadius: 5)
-                            )
-                            .accessibilityAddTraits(index == selection.index ? .isSelected : [])
-                            .id(result.id)
-                        }
-                    }
-                    .padding(.horizontal, 2)
-                }
-                .onChange(of: selection.index) {
-                    guard !appState.textSearchResultsAreStale, appState.textSearchResults.indices.contains(selection.index) else { return }
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        proxy.scrollTo(appState.textSearchResults[selection.index].id, anchor: .center)
-                    }
-                }
-            }
-            .disabled(appState.textSearchResultsAreStale)
-            .overlay {
-                if !appState.isSearchingText, !query.isEmpty, appState.textSearchResults.isEmpty {
-                    ContentUnavailableView("没有匹配的内容", systemImage: "text.magnifyingglass")
-                }
-            }
-        }
-        .padding(16)
-        .frame(width: 700, height: 520)
-        .onAppear {
-            appState.searchWorkspaceText(query: "")
-            isQueryFocused = true
-        }
-        .onDisappear { appState.cancelSearches() }
-        .onChange(of: appState.textSearchResults) {
-            selection.clamp(toCount: appState.textSearchResults.count)
-        }
-        .searchResultArrowKeys(
-            isEnabled: isQueryFocused,
-            count: appState.textSearchResults.count,
-            selection: $selection
-        )
-    }
-
-    private func openSelectedResult() {
-        guard appState.textSearchResults.indices.contains(selection.index) else { return }
-        let result = appState.textSearchResults[selection.index]
-        appState.selectFile(result.fileURL, line: result.line)
         appState.selectSection(.files)
         dismiss()
     }
