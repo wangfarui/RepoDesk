@@ -5499,28 +5499,31 @@ final class AppState {
         historyDiffReturnPosition = HistoryDiffReturnPosition(context: context, readingPosition: position)
     }
 
+    @discardableResult
     func jumpToSource(
         repositoryID: RegisteredRepository.ID,
         path: String,
         line: Int?,
         highlightsLine: Bool = false
-    ) {
+    ) -> Bool {
         guard let repository = repositories.first(where: { $0.id == repositoryID }),
               let repositoryURL = repositoryURL(for: repository) else {
             jumpToSourceErrorMessage = "无法定位 Repository。"
-            return
+            return false
         }
         let fileURL = repositoryURL.appendingPathComponent(path).standardizedFileURL
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             jumpToSourceErrorMessage = "文件不存在或已删除：\(path)"
-            return
+            return false
         }
+        jumpToSourceErrorMessage = nil
         selectFile(fileURL, line: line)
         if highlightsLine, let line, line > 0 {
             if showsMarkdownPreview { setMarkdownPreview(false) }
             selectedSourceNavigationRequest = NativeTextNavigationRequest(line: line, highlightsLine: true)
         }
         selectSection(.files)
+        return true
     }
 
     func selectHistoryBranchFilter(_ filter: GitHistoryBranchFilter) {

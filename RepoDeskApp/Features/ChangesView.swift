@@ -1710,11 +1710,14 @@ private struct GitDiffComparisonContent: View {
                 ignoresWhitespace: appState.ignoresWhitespaceInDiff,
                 toggleIgnoreWhitespace: appState.toggleIgnoreWhitespace,
                 jumpToSource: { position in
-                    appState.jumpToSource(
+                    let didJump = appState.jumpToSource(
                         repositoryID: repository.id,
                         path: selection.path,
                         line: position.sourceLine
                     )
+                    if didJump {
+                        close()
+                    }
                 },
                 lockedPresentation: .sideBySide,
                 oldBlame: visibleBlameSides.contains(.old) ? (oldBlameCache ?? [:]) : nil,
