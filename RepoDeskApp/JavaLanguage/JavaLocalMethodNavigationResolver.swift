@@ -1,6 +1,6 @@
 import Foundation
 
-/// A document-only fallback, deliberately limited to calls on the current type.
+/// Document parsing for local calls and explicit field receivers.
 /// JDT remains authoritative for inheritance and complex Java type inference.
 enum JavaLocalMethodNavigationResolver {
     private typealias Token = JavaSyntaxHighlighter.Token
@@ -17,6 +17,71 @@ enum JavaLocalMethodNavigationResolver {
         let owner: Int
         let parameters: [Parameter]
         let body: Range<Int>?
+    }
+
+    /// Only fields with an explicit, unshadowed type qualify for source-first
+    /// cross-file navigation. Parameters, inferred types and chains need JDT.
+    static func receiverCall(for request: JavaNavigationRequest) -> (typeName: String, methodName: String, argumentCount: Int)? {
+        guard request.action == .contextual || request.action == .declaration else { return nil }
+        let index = SourceLineIndex(text: request.documentText)
+        guard index.lineStartOffsets.indices.contains(request.position.line) else { return nil }
+        let offset = index.lineStartOffsets[request.position.line] + request.position.character
+        let tokens = JavaSyntaxHighlighter.tokenize(request.documentText).filter { $0.kind != .comment }
+        guard let call = tokens.firstIndex(where: { NSLocationInRange(offset, $0.range) }),
+              call >= 2, call + 1 < tokens.count, tokens[call].kind == .identifier,
+              tokens[call - 1].text == ".", tokens[call - 2].kind == .identifier,
+              tokens[call + 1].text == "(" else { return nil }
+        let receiver = call - 2
+        let explicitThis = receiver >= 2 && tokens[receiver - 1].text == "." && tokens[receiver - 2].text == "this"
+            && (receiver < 3 || tokens[receiver - 3].text != ".")
+        guard receiver == 0 || tokens[receiver - 1].text != "." || explicitThis else { return nil }
+        let structure = Structure(tokens: tokens)
+        guard let owner = structure.owners[call], structure.typeNames[owner] != nil,
+              structure.owners[owner] == nil, !structure.inheritedOwners.contains(owner),
+              let close = structure.pairs[call + 1],
+              let arguments = split((call + 2)..<close, tokens: tokens, structure: structure, isParameters: false) else { return nil }
+        let fields = Set(JavaSyntaxHighlighter.highlights(in: request.documentText)
+            .filter { $0.style == .fieldDeclaration }.map(\.range.location))
+        let declarations = tokens.indices.filter {
+            tokens[$0].text == tokens[receiver].text && fields.contains(tokens[$0].range.location)
+                && structure.owners[$0] == owner
+        }
+        guard declarations.count == 1, let field = declarations.first,
+              let type = variableType(at: field, tokens: tokens),
+              !type.contains("["), !structure.typeNames.values.contains(type) else { return nil }
+        if !explicitThis {
+            // Conservatively decline any other bare use of this name. In
+            // particular this catches parameters, locals and lambda bindings.
+            guard tokens.indices.allSatisfy({ i in
+                tokens[i].text != tokens[receiver].text || i == field
+                    || (i + 1 < tokens.count && tokens[i + 1].text == ".")
+            }) else { return nil }
+        }
+        // A type parameter may shadow an imported type of the same name.
+        guard !tokens.indices.contains(where: { i in
+            tokens[i].text == type && i > 0 && ["<", ","].contains(tokens[i - 1].text)
+        }) else { return nil }
+        return (type, tokens[call].text, arguments.count)
+    }
+
+    static func uniqueReceiverTarget(
+        named name: String, argumentCount: Int, in text: String, fileURL: URL, typeName: String
+    ) -> JavaNavigationTarget? {
+        let targets = declarations(named: name, in: text, fileURL: fileURL, typeName: typeName)
+        guard targets.count == 1, let target = targets.first else { return nil }
+        let tokens = JavaSyntaxHighlighter.tokenize(text).filter { $0.kind != .comment }
+        let structure = Structure(tokens: tokens)
+        let index = SourceLineIndex(text: text)
+        let offset = index.lineStartOffsets[target.range.start.line] + target.range.start.character
+        guard let method = tokens.firstIndex(where: { $0.range.location == offset }),
+              let owner = structure.owners[method], structure.owners[owner] == nil,
+              !structure.inheritedOwners.contains(owner),
+              let close = structure.pairs[method + 1],
+              let parts = split((method + 2)..<close, tokens: tokens, structure: structure, isParameters: true) else { return nil }
+        let parameters = parts.compactMap { parameter($0, tokens: tokens, structure: structure) }
+        guard parameters.count == parts.count,
+              parameters.last?.isVarargs == true ? argumentCount >= parameters.count - 1 : argumentCount == parameters.count else { return nil }
+        return target
     }
 
     static func declarations(named name: String, in text: String, fileURL: URL, typeName: String) -> [JavaNavigationTarget] {

@@ -3316,6 +3316,15 @@ final class AppState {
                 ? await Task.detached(priority: .userInitiated) {
                     JavaLocalMethodNavigationResolver.targets(for: navigationRequest)
                 }.value.map { self.annotateJavaNavigationTarget($0) } : []
+            // Explicit field types and unique, non-inherited source methods can
+            // resolve by package path even if JDT's first binding query is slow.
+            // Read live tabs so unsaved target edits retain their correct ranges.
+            let sourceReceiverTargets = sourceDefinitionTargets.isEmpty && enumDeclaration == nil
+                && myBatisTargets.isEmpty
+                ? await JavaWorkspaceNavigationFallback.receiverTargets(
+                    for: navigationRequest, workspaceURL: workspaceURL, repositories: repositories,
+                    documents: liveJavaDocuments
+                ) : []
             let sourceCallerTargets = !hasReadyJavaSession && !hasUnsavedJavaTabs
                 && JavaWorkspaceNavigationFallback.isMethodDeclaration(navigationRequest)
                 ? await JavaWorkspaceNavigationFallback.targets(
@@ -3333,6 +3342,8 @@ final class AppState {
                 targets = myBatisTargets
             } else if !sourceDefinitionTargets.isEmpty {
                 targets = sourceDefinitionTargets
+            } else if !sourceReceiverTargets.isEmpty {
+                targets = sourceReceiverTargets
             } else if !sourceCallerTargets.isEmpty {
                 targets = sourceCallerTargets
             } else {

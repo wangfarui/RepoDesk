@@ -36,6 +36,55 @@ enum JavaWorkspaceNavigationFallback {
             && methodDeclarationRange(in: request.documentText, at: request.position) != nil
     }
 
+    /// Resolve an unambiguous field call by its package path, without importing
+    /// the Java project or building a workspace-wide filename index.
+    static func receiverTargets(
+        for request: JavaNavigationRequest,
+        workspaceURL: URL?,
+        repositories: [RegisteredRepository],
+        documents: [URL: String] = [:]
+    ) async -> [JavaNavigationTarget] {
+        guard let workspaceURL,
+              let repositoryURL = owningRepository(fileURL: request.fileURL, workspaceURL: workspaceURL,
+                                                    repositories: repositories) else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            guard let call = JavaLocalMethodNavigationResolver.receiverCall(for: request) else { return [] }
+            let code = codeMaskingLiterals(in: request.documentText)
+            let package = packageName(in: code)
+            guard !package.isEmpty else { return [] }
+            var sourceRoot = request.fileURL.deletingLastPathComponent()
+            for _ in package.split(separator: ".") { sourceRoot.deleteLastPathComponent() }
+            let expectedDirectory = sourceRoot.appendingPathComponent(package.replacingOccurrences(of: ".", with: "/"))
+            guard expectedDirectory.standardizedFileURL == request.fileURL.deletingLastPathComponent().standardizedFileURL,
+                  sourceRoot.lastPathComponent == "java",
+                  ["main", "test"].contains(sourceRoot.deletingLastPathComponent().lastPathComponent),
+                  JavaNavigationFileScope.contains(request.fileURL, under: repositoryURL) else { return [] }
+            let qualifiedName: String
+            if call.typeName.contains(".") {
+                qualifiedName = call.typeName
+            } else {
+                let importPattern = #"(?m)^\s*import\s+(static\s+)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\."#
+                    + NSRegularExpression.escapedPattern(for: call.typeName) + #")\s*;"#
+                let expression = try? NSRegularExpression(pattern: importPattern)
+                let source = code as NSString
+                let imports = expression?.matches(in: code, range: NSRange(location: 0, length: source.length)) ?? []
+                guard imports.count <= 1, imports.allSatisfy({ $0.range(at: 1).location == NSNotFound }) else { return [] }
+                qualifiedName = imports.first.map { source.substring(with: $0.range(at: 2)) } ?? package + "." + call.typeName
+            }
+            let targetFile = sourceRoot.appendingPathComponent(qualifiedName.replacingOccurrences(of: ".", with: "/") + ".java")
+                .standardizedFileURL
+            guard targetFile != request.fileURL.standardizedFileURL,
+                  JavaNavigationFileScope.contains(targetFile, under: repositoryURL),
+                  let text = documents[targetFile] ?? (try? String(contentsOf: targetFile, encoding: .utf8)),
+                  packageName(in: codeMaskingLiterals(in: text)) == qualifiedName.split(separator: ".").dropLast().joined(separator: "."),
+                  let target = JavaLocalMethodNavigationResolver.uniqueReceiverTarget(
+                    named: call.methodName, argumentCount: call.argumentCount, in: text, fileURL: targetFile,
+                    typeName: targetFile.deletingPathExtension().lastPathComponent
+                  ), !Task.isCancelled else { return [] }
+            return [target]
+        }.value
+    }
+
     static func targets(
         for request: JavaNavigationRequest,
         workspaceURL: URL?,
